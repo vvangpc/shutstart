@@ -52,7 +52,7 @@
 - 新增 pytest 单元测试 (42 项,含版本号一致性检查),CI 在打包前先跑测试。
 - 新增 `CHANGELOG.md`,发版时 Release 说明自动取自对应版本段落。
 - 修复打包失败: Inno Setup 上游把简体中文语言文件从 `Languages/Unofficial/` 移到了 `Languages/`,原下载地址 404;现在优先使用安装包自带的文件,其次依次尝试新旧地址。
-- `actions/checkout` / `actions/setup-python` 升级到 v5 / v6 (Node 24 运行时),消除 Node 20 弃用警告。
+- `actions/checkout` / `actions/setup-python` 升级到 v5 / v6 (Node 24 运行时),消除这两个 action 的 Node 20 弃用警告 (`upload-artifact` / `action-gh-release` 仍有,留待后续升级)。
 
 > **已开启管理员模式自启的用户**: 升级后请在设置里取消勾选「以管理员身份启动」→ 确定 → 再勾选 → 确定,以按新定义重建任务计划 (各弹一次 UAC)。
 
