@@ -52,11 +52,19 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger(__name__).info("ShutStart starting (settings_mode=%s)", args.settings)
 
     from .app import create_app
+    from .single_instance import SingleInstance
     from .ui import themes
     from .ui.main_dialog import MainDialog
     from .ui.settings_dialog import SettingsDialog
 
     app = create_app([sys.argv[0]])
+
+    instance = SingleInstance()
+    if not instance.is_primary:
+        logging.getLogger(__name__).info("Another ShutStart is running; surfacing it")
+        instance.notify_primary()
+        return 0
+    instance.listen()
 
     cfg = config.load()
     is_empty = not cfg.get("a_list") and not cfg.get("b_list")
@@ -77,12 +85,23 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
         dlg = SettingsDialog(banner=banner)
-        dlg.exec_()
-        return 0
+    else:
+        dlg = MainDialog()
 
-    dlg = MainDialog()
+    instance.activation_requested.connect(lambda: _bring_to_front(dlg))
     dlg.exec_()
+    instance.close()
     return 0
+
+
+def _bring_to_front(dlg) -> None:
+    from PyQt5.QtWidgets import QApplication
+
+    target = QApplication.activeModalWidget() or dlg
+    if target.isMinimized():
+        target.showNormal()
+    target.raise_()
+    target.activateWindow()
 
 
 if __name__ == "__main__":

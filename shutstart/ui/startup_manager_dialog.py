@@ -1,15 +1,20 @@
 """Local-machine startup item manager: lists Run/RunOnce + Startup-folder entries."""
 from __future__ import annotations
 
+import os
+import subprocess
+
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -18,7 +23,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .. import config, startup_inventory
+from .. import config, startup_inventory, winutil
 
 
 DIALOG_NAME = "startup_manager"
@@ -37,6 +42,8 @@ class StartupManagerDialog(QDialog):
         self.resize(*remembered) if remembered else self.resize(900, 540)
 
         self._entries: list[dict] = []
+        self._visible: list[dict] = []
+        self._elevated = winutil.is_elevated()
 
         outer = QVBoxLayout(self)
 
@@ -54,6 +61,7 @@ class StartupManagerDialog(QDialog):
         filter_row.addWidget(self.show_service_cb)
 
         refresh_btn = QPushButton("刷新")
+        refresh_btn.setAutoDefault(False)
         refresh_btn.clicked.connect(self._reload)
         filter_row.addWidget(refresh_btn)
         filter_row.addStretch(1)
@@ -66,6 +74,8 @@ class StartupManagerDialog(QDialog):
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_context_menu)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
@@ -73,10 +83,15 @@ class StartupManagerDialog(QDialog):
         header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         outer.addWidget(self.table, 1)
 
-        hint = QLabel(
+        hint_text = (
             "切换启用状态会写入 StartupApproved 注册表 (与任务管理器『启动应用』页一致),"
-            "原 Run 条目保留,可随时恢复。HKLM / 公共启动项需要管理员权限,本对话框只读显示。"
+            "原 Run 条目保留,可随时恢复。右键条目可打开文件所在位置。"
         )
+        if self._elevated:
+            hint_text += " 当前以管理员身份运行,HKLM / 公共启动项也可修改。"
+        else:
+            hint_text += " HKLM / 公共启动项需要管理员权限,当前只读显示。"
+        hint = QLabel(hint_text)
         hint.setStyleSheet("color: #666;")
         hint.setWordWrap(True)
         outer.addWidget(hint)
@@ -102,6 +117,7 @@ class StartupManagerDialog(QDialog):
     def _render(self) -> None:
         show_service = self.show_service_cb.isChecked()
         visible = [e for e in self._entries if show_service or not e.get("is_service_like")]
+        self._visible = visible
         self.table.setRowCount(len(visible))
         for row, entry in enumerate(visible):
             name = entry.get("name", "")
@@ -112,6 +128,7 @@ class StartupManagerDialog(QDialog):
                 QTableWidgetItem(entry.get("command", "")),
                 QTableWidgetItem(entry.get("source", "")),
             ]
+            cells[1].setToolTip(entry.get("command", ""))
             for col, item in enumerate(cells):
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 if entry.get("is_service_like"):
@@ -126,7 +143,7 @@ class StartupManagerDialog(QDialog):
             cb.setChecked(bool(entry.get("enabled", True)))
             if not entry.get("is_writable"):
                 cb.setEnabled(False)
-                cb.setToolTip("需要管理员权限")
+                cb.setToolTip(entry.get("readonly_reason") or "需要管理员权限")
             cb.toggled.connect(
                 lambda checked, e=entry, c=cb: self._on_toggle(e, checked, c)
             )
@@ -157,6 +174,23 @@ class StartupManagerDialog(QDialog):
             cb.blockSignals(True)
             cb.setChecked(not checked)
             cb.blockSignals(False)
+
+    def _on_context_menu(self, pos) -> None:
+        row = self.table.rowAt(pos.y())
+        if not (0 <= row < len(self._visible)):
+            return
+        entry = self._visible[row]
+        location = entry.get("location") or ""
+        menu = QMenu(self)
+        open_act = menu.addAction("打开文件所在位置")
+        open_act.setEnabled(bool(location) and os.path.exists(location))
+        copy_act = menu.addAction("复制命令")
+        chosen = menu.exec_(self.table.viewport().mapToGlobal(pos))
+        if chosen is open_act:
+            # explorer /select, highlights the file in its folder.
+            subprocess.Popen(f'explorer.exe /select,"{os.path.normpath(location)}"')
+        elif chosen is copy_act:
+            QApplication.clipboard().setText(entry.get("command", ""))
 
     # -------------------- Lifecycle --------------------
     def done(self, result: int) -> None:

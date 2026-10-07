@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import os
-import re
-import uuid
 from typing import Optional
 
 import psutil
@@ -25,10 +23,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
-
-def _slugify(text: str, fallback: str = "item") -> str:
-    s = re.sub(r"[^a-zA-Z0-9_-]+", "-", text.strip().lower()).strip("-")
-    return s or f"{fallback}-{uuid.uuid4().hex[:8]}"
+from .. import config
 
 
 _SYSTEM_USERNAMES = {
@@ -234,7 +229,7 @@ class AItemEditor(QDialog):
 
     def result_item(self) -> dict:
         return {
-            "id": (self._original or {}).get("id") or _slugify(self.name_edit.text(), "a"),
+            "id": (self._original or {}).get("id") or config.new_item_id("a"),
             "display_name": self.name_edit.text().strip(),
             "process_names": self._parse_proc_names(),
             "default_checked": self.default_check.isChecked(),
@@ -320,7 +315,7 @@ class BItemEditor(QDialog):
 
     def result_item(self) -> dict:
         return {
-            "id": (self._original or {}).get("id") or _slugify(self.name_edit.text(), "b"),
+            "id": (self._original or {}).get("id") or config.new_item_id("b"),
             "display_name": self.name_edit.text().strip(),
             "exe_path": self.path_edit.text().strip(),
             "args": self.args_edit.text().strip(),

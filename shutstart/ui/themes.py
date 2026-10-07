@@ -142,6 +142,11 @@ QCheckBox::indicator:disabled {
     background-color: #f0ebe0;
     border-color: #e0d2b8;
 }
+QCheckBox::indicator:checked:disabled {
+    background-color: #e9bfae;
+    border-color: #e0b09c;
+    image: url("__CHECK_URL__");
+}
 QSplitter::handle:horizontal {
     background-color: #ebe0cb;
     width: 6px;
@@ -344,6 +349,11 @@ QCheckBox::indicator:checked {
 QCheckBox::indicator:disabled {
     background-color: #f0f0f3;
     border-color: #d2d2d7;
+}
+QCheckBox::indicator:checked:disabled {
+    background-color: #a8cbf2;
+    border-color: #96bdeb;
+    image: url("__CHECK_URL__");
 }
 QSplitter::handle:horizontal {
     background-color: #d2d2d7;

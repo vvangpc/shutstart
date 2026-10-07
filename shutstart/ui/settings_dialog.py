@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import os
 from typing import Optional
 
 from PyQt5.QtCore import Qt
@@ -30,7 +29,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .. import autostart, autostart_task, config
+from .. import autostart, autostart_task, config, launcher
 from . import themes
 from .item_editor import AItemEditor, BItemEditor
 
@@ -152,9 +151,27 @@ class SettingsDialog(QDialog):
         self.countdown_cb.toggled.connect(self.countdown_spin.setEnabled)
         countdown_row.addWidget(self.countdown_spin)
 
+        action_label = QLabel("归零后:")
+        action_label.setStyleSheet("background: transparent;")
+        countdown_row.addWidget(action_label)
+        self.countdown_action_combo = QComboBox()
+        self.countdown_action_combo.addItem("自动取消 (什么都不做)", userData=config.COUNTDOWN_CANCEL)
+        self.countdown_action_combo.addItem("自动执行已勾选项", userData=config.COUNTDOWN_EXECUTE)
+        self.countdown_action_combo.setToolTip(
+            "自动取消: 倒计时结束直接关闭,不关也不启任何软件。\n"
+            "自动执行: 倒计时结束等同于点了「确认」—— 关闭 / 启动当前已勾选的项目,\n"
+            "适合想让开机流程全自动、只在需要时手动干预的情况。"
+        )
+        idx = self.countdown_action_combo.findData(
+            self._cfg.get("countdown_action", config.COUNTDOWN_CANCEL)
+        )
+        self.countdown_action_combo.setCurrentIndex(max(0, idx))
+        self.countdown_action_combo.setEnabled(self.countdown_cb.isChecked())
+        self.countdown_cb.toggled.connect(self.countdown_action_combo.setEnabled)
+        countdown_row.addWidget(self.countdown_action_combo)
+
         countdown_hint = QLabel(
-            f"(范围 {config.COUNTDOWN_MIN}–{config.COUNTDOWN_MAX} 秒,即 30 秒至 10 分钟;"
-            "归零后自动取消执行并关闭程序)"
+            f"(范围 {config.COUNTDOWN_MIN}–{config.COUNTDOWN_MAX} 秒;操作主窗口时重新计时)"
         )
         countdown_hint.setStyleSheet("color: #888; background: transparent;")
         countdown_row.addWidget(countdown_hint)
@@ -252,6 +269,20 @@ class SettingsDialog(QDialog):
         self.del_btn.clicked.connect(self._on_delete)
         col.addWidget(self.del_btn)
 
+        col.addSpacing(12)
+
+        # Order matters: it's the row order in the boot dialog and the order
+        # B-items are launched in (e.g. start a proxy before what needs it).
+        self.up_btn = QPushButton("上移")
+        self.up_btn.setMinimumWidth(96)
+        self.up_btn.clicked.connect(lambda: self._on_move(-1))
+        col.addWidget(self.up_btn)
+
+        self.down_btn = QPushButton("下移")
+        self.down_btn.setMinimumWidth(96)
+        self.down_btn.clicked.connect(lambda: self._on_move(1))
+        col.addWidget(self.down_btn)
+
         col.addStretch(1)
         return col
 
@@ -273,11 +304,17 @@ class SettingsDialog(QDialog):
         self._update_button_states()
 
     def _update_button_states(self) -> None:
-        has_target = self._current_kind is not None and (
-            self._lw_for(self._current_kind).currentRow() >= 0
-        )
+        row = -1
+        count = 0
+        if self._current_kind is not None:
+            lw = self._lw_for(self._current_kind)
+            row = lw.currentRow()
+            count = lw.count()
+        has_target = row >= 0
         self.edit_btn.setEnabled(has_target)
         self.del_btn.setEnabled(has_target)
+        self.up_btn.setEnabled(has_target and row > 0)
+        self.down_btn.setEnabled(has_target and row < count - 1)
 
     def _lw_for(self, kind: str) -> QListWidget:
         return self.a_list if kind == "A" else self.b_list
@@ -306,7 +343,7 @@ class SettingsDialog(QDialog):
             tags = []
             if it.get("default_admin"):
                 tags.append("管理员")
-            if not exe or not os.path.isfile(exe):
+            if not launcher.target_exists(it):
                 tags.append("路径不存在")
             suffix = f"  [{' / '.join(tags)}]" if tags else ""
             label = f"{label}  —  {exe}{suffix}"
@@ -383,6 +420,24 @@ class SettingsDialog(QDialog):
             self._current_kind = None
         self._update_button_states()
 
+    def _on_move(self, delta: int) -> None:
+        kind = self._current_kind
+        if kind is None:
+            return
+        lw = self._lw_for(kind)
+        row = lw.currentRow()
+        items = self._items_for(kind)
+        target = row + delta
+        if row < 0 or not (0 <= target < len(items)):
+            return
+        items[row], items[target] = items[target], items[row]
+        if kind == "A":
+            self._refresh_a()
+        else:
+            self._refresh_b()
+        lw.setCurrentRow(target)
+        self._update_button_states()
+
     # -------------------- Startup manager --------------------
     def _on_open_startup_manager(self) -> None:
         from .startup_manager_dialog import StartupManagerDialog
@@ -422,7 +477,7 @@ class SettingsDialog(QDialog):
                 return (False, f"清除 HKCU\\Run 失败:\n{e}")
             if not prev_admin:
                 # Need to (re)create the task — prompts UAC.
-                if not autostart_task.create(autostart.current_exe_path()):
+                if not autostart_task.create(autostart.launch_argv()):
                     # User denied UAC or schtasks failed. Fall back to user-mode autostart.
                     try:
                         autostart.enable()
@@ -453,22 +508,28 @@ class SettingsDialog(QDialog):
 
     # -------------------- Save --------------------
     def _on_ok(self) -> None:
-        self._cfg["a_list"] = self._a_items
-        self._cfg["b_list"] = self._b_items
-        self._cfg["theme"] = self.theme_combo.currentData() or themes.DEFAULT_THEME
-        self._cfg["countdown_enabled"] = self.countdown_cb.isChecked()
-        self._cfg["countdown_seconds"] = config.clamp_countdown(self.countdown_spin.value())
+        changes = {
+            "a_list": self._a_items,
+            "b_list": self._b_items,
+            "theme": self.theme_combo.currentData() or themes.DEFAULT_THEME,
+            "countdown_enabled": self.countdown_cb.isChecked(),
+            "countdown_seconds": config.clamp_countdown(self.countdown_spin.value()),
+            "countdown_action": self.countdown_action_combo.currentData()
+            or config.COUNTDOWN_CANCEL,
+        }
 
         # Apply autostart first so a UAC denial can downgrade autostart_admin
         # before we persist.
         want_enable = self.autostart_cb.isChecked()
         want_admin = want_enable and self.autostart_admin_cb.isChecked()
         final_admin, warn = self._apply_autostart(want_enable, want_admin)
-        self._cfg["autostart_enabled"] = want_enable
-        self._cfg["autostart_admin"] = final_admin
+        changes["autostart_enabled"] = want_enable
+        changes["autostart_admin"] = final_admin
 
+        # Merge onto a fresh read: the startup manager (opened from here) saves
+        # its own preferences, which our open-time snapshot would roll back.
         try:
-            config.save(self._cfg)
+            self._cfg = config.update(changes)
         except OSError as e:
             QMessageBox.critical(self, "保存失败", f"无法写入配置文件:\n{e}")
             return
