@@ -12,10 +12,10 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -52,21 +52,43 @@ jobs:
       - name: Install Chinese Simplified language file for Inno Setup
         shell: pwsh
         run: |
-          $url = "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl"
-          $dst1 = "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl"
-          $dst2 = "C:\Program Files\Inno Setup 6\Languages\ChineseSimplified.isl"
-          $written = $false
-          foreach ($dst in @($dst1, $dst2)) {
-            $parent = Split-Path $dst -Parent
-            if (Test-Path $parent) {
-              Invoke-WebRequest -Uri $url -OutFile $dst -UseBasicParsing
-              Write-Host "Installed: $dst"
-              $written = $true
-            }
-          }
-          if (-not $written) {
+          # Newer Inno Setup releases bundle ChineseSimplified.isl; older ones
+          # need it fetched. Upstream moved it out of Languages/Unofficial/, so
+          # try the current location first and the old one as a fallback.
+          $urls = @(
+            "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl",
+            "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl"
+          )
+          $dirs = @(
+            "C:\Program Files (x86)\Inno Setup 6\Languages",
+            "C:\Program Files\Inno Setup 6\Languages"
+          ) | Where-Object { Test-Path $_ }
+          if (-not $dirs) {
             Write-Error "No Inno Setup Languages folder found"
             exit 1
+          }
+          foreach ($dir in $dirs) {
+            $dst = Join-Path $dir "ChineseSimplified.isl"
+            if (Test-Path $dst) {
+              Write-Host "Already bundled: $dst"
+              continue
+            }
+            $ok = $false
+            foreach ($url in $urls) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile $dst -UseBasicParsing
+                Write-Host "Installed $dst from $url"
+                $ok = $true
+                break
+              } catch {
+                Remove-Item $dst -ErrorAction SilentlyContinue
+                Write-Host "Not available: $url"
+              }
+            }
+            if (-not $ok) {
+              Write-Error "Could not obtain ChineseSimplified.isl"
+              exit 1
+            }
           }
 
       - name: Compile installer
