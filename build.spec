@@ -16,7 +16,7 @@ a = Analysis(
     pathex=['.'],
     binaries=[],
     datas=[
-        # Ship the resources folder so themes.icon_path() can find ICOs at runtime.
+        # Ship the resources folder so gui.theme.icon_path() can find the ICO at runtime.
         ('shutstart/resources', 'shutstart/resources'),
     ],
     hiddenimports=[
@@ -32,12 +32,13 @@ a = Analysis(
         'shutstart.startup_inventory',
         'shutstart.winutil',
         'PyQt5.QtNetwork',
-        'shutstart.ui',
-        'shutstart.ui.themes',
-        'shutstart.ui.main_dialog',
-        'shutstart.ui.settings_dialog',
-        'shutstart.ui.startup_manager_dialog',
-        'shutstart.ui.item_editor',
+        'PyQt5.QtSvg',
+        'shutstart.gui',
+        'shutstart.gui.theme',
+        'shutstart.gui.widgets',
+        'shutstart.gui.main_dialog',
+        'shutstart.gui.settings_dialog',
+        'shutstart.gui.process_picker',
     ],
     hookspath=[],
     hooksconfig={},

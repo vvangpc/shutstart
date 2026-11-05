@@ -1,4 +1,7 @@
 import json
+from pathlib import Path
+
+import pytest
 
 from shutstart import config
 
@@ -88,3 +91,87 @@ def test_update_merges_onto_fresh_read(appdata):
 
 def test_new_item_ids_are_unique():
     assert len({config.new_item_id("a") for _ in range(200)}) == 200
+
+
+@pytest.mark.parametrize("operation", [
+    lambda: config.update({"theme": "mac"}),
+    lambda: config.set_window_size("main", 800, 600),
+])
+def test_read_failure_cannot_overwrite_config(appdata, monkeypatch, operation):
+    _write(appdata, {"a_list": [{"display_name": "keep me"}]})
+    path = config.config_path()
+    original = path.read_bytes()
+    real_open = Path.open
+
+    def locked(p, *args, **kwargs):
+        if p == path:
+            raise PermissionError("temporarily locked")
+        return real_open(p, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "open", locked)
+        with pytest.raises(PermissionError):
+            operation()
+    assert path.read_bytes() == original
+
+
+def test_failed_backup_does_not_replace_corrupt_file(appdata, monkeypatch):
+    _write(appdata, "{recoverable fragment")
+    path = config.config_path()
+    original = path.read_bytes()
+    real_replace = config.os.replace
+
+    def fail_backup(src, dst):
+        if Path(src) == path:
+            raise PermissionError("backup denied")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(config.os, "replace", fail_backup)
+    with pytest.raises(PermissionError):
+        config.load()
+    assert path.read_bytes() == original
+
+
+def test_multiple_corrupt_files_keep_distinct_backups(appdata, monkeypatch):
+    monkeypatch.setattr(config.time, "strftime", lambda _: "same-second")
+    for fragment in ("{first", "{second"):
+        _write(appdata, fragment)
+        config.load()
+    backups = (appdata / "ShutStart").glob("config.corrupt-*.json")
+    assert {p.read_text() for p in backups} == {"{first", "{second"}
+
+
+def test_malformed_fields_are_safe_for_ui(appdata):
+    _write(appdata, {
+        "theme": [], "countdown_action": {}, "countdown_seconds": float("inf"),
+        "autostart_admin": "false", "countdown_enabled": "true",
+        "a_list": [{"display_name": 12, "default_checked": "false"}],
+        "b_list": [{"exe_path": [], "args": 42, "working_dir": {}, "default_admin": "false"}],
+    })
+    cfg = config.load()
+    assert cfg["theme"] == config.DEFAULT_THEME
+    assert cfg["countdown_action"] == config.COUNTDOWN_CANCEL
+    assert cfg["countdown_seconds"] == config.DEFAULT_COUNTDOWN_SECONDS
+    assert cfg["autostart_admin"] is False
+    assert cfg["countdown_enabled"] is False
+    assert cfg["a_list"][0]["default_checked"] is False
+    assert cfg["a_list"][0]["display_name"] == "(未命名)"
+    b = cfg["b_list"][0]
+    assert b["exe_path"] == b["args"] == b["working_dir"] == ""
+    assert b["default_admin"] is False
+    assert config.get_window_size({"window_state": {"main": [float("inf"), 400]}}, "main") is None
+
+
+def test_atomic_save_failure_keeps_original_and_cleans_temp(appdata, monkeypatch):
+    config.load()
+    path = config.config_path()
+    original = path.read_bytes()
+
+    def fail_replace(*args):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(config.os, "replace", fail_replace)
+    with pytest.raises(PermissionError):
+        config.update({"theme": "mac"})
+    assert path.read_bytes() == original
+    assert not list(path.parent.glob("*.tmp"))

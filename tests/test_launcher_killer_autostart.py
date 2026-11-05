@@ -1,5 +1,7 @@
 import sys
 
+import pytest
+
 from shutstart import autostart, autostart_task, killer, launcher, winutil
 
 
@@ -115,3 +117,87 @@ def test_is_console_exe():
 
 def test_current_user_sam():
     assert "\\" in winutil.current_user_sam()
+
+
+@pytest.mark.parametrize("suffix", [".exe", ".lnk", ".bat", ".cmd"])
+@pytest.mark.parametrize("success", [False, True])
+def test_elevated_launch_respects_unchecked_admin(tmp_path, monkeypatch, suffix, success):
+    target = tmp_path / ("A B" + suffix)
+    target.touch()
+    calls = []
+    monkeypatch.setattr(winutil, "is_elevated", lambda: True)
+
+    def desktop(*args, **kwargs):
+        calls.append((args, kwargs))
+        return success
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unchecked admin must never launch with the current elevated token")
+
+    monkeypatch.setattr(winutil, "spawn_as_desktop_user", desktop)
+    monkeypatch.setattr(winutil, "shell_execute", forbidden)
+    monkeypatch.setattr(launcher.subprocess, "Popen", forbidden)
+    args = '--config "C:\\x y\\z.yaml"'
+    outcome = launcher.launch_one({"exe_path": str(target), "args": args}, False)
+    assert outcome == ("launched" if success else "failed")
+    assert len(calls) == 1
+    if suffix == ".exe":
+        assert calls[0][0][0] == str(target)
+        assert calls[0][0][1] == launcher.build_cmdline(str(target), args)
+    else:
+        helper = autostart.launch_argv() + [
+            "--shell-launch", str(target), f"--shell-args={args}", f"--shell-cwd={tmp_path}"
+        ]
+        assert calls[0][0][1] == launcher.subprocess.list2cmdline(helper)
+        assert calls[0][1] == {"wait_timeout_ms": 30000}
+
+
+@pytest.mark.parametrize("result, exitcode", [(33, 0), (5, 1), (2, 1)])
+def test_shell_helper_returns_shell_result_without_gui(monkeypatch, result, exitcode):
+    from shutstart import __main__ as entry
+
+    def forbidden():
+        pytest.fail("helper must bypass configuration, logging and single-instance UI")
+
+    monkeypatch.setattr(entry, "_setup_logging", forbidden)
+    monkeypatch.setattr(winutil, "is_elevated", lambda: False)
+    calls = []
+    monkeypatch.setattr(winutil, "shell_execute", lambda *args: calls.append(args) or result)
+    assert entry.main([
+        "--shell-launch", r"C:\A B\x.lnk", '--shell-args=--name "a b"',
+        "--shell-cwd=C:\\A B",
+    ]) == exitcode
+    assert calls == [("open", r"C:\A B\x.lnk", '--name "a b"', r"C:\A B")]
+
+
+def test_shell_helper_refuses_elevated_token(monkeypatch):
+    from shutstart import __main__ as entry
+
+    monkeypatch.setattr(winutil, "is_elevated", lambda: True)
+    monkeypatch.setattr(winutil, "shell_execute", lambda *args: pytest.fail("must not launch"))
+    assert entry.main(["--shell-launch", "x.lnk"]) == 1
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_autostart_disable_ignores_only_missing_values(monkeypatch, error):
+    def fail(*args):
+        raise error("test")
+
+    monkeypatch.setattr(autostart.winreg, "OpenKey", fail)
+    if error is PermissionError:
+        with pytest.raises(error):
+            autostart.disable()
+    else:
+        autostart.disable()
+
+
+def test_autostart_enable_creates_missing_run_key(monkeypatch):
+    from unittest.mock import MagicMock
+
+    key = MagicMock()
+    monkeypatch.setattr(autostart.winreg, "CreateKeyEx", key)
+    write = MagicMock()
+    monkeypatch.setattr(autostart.winreg, "SetValueEx", write)
+    autostart.enable()
+    assert key.call_args.args[1] == autostart.RUN_KEY
+    assert write.call_args.args[-1] == autostart.launch_command()

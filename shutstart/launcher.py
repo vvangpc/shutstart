@@ -6,12 +6,11 @@ import os
 import subprocess
 from dataclasses import dataclass
 
-from . import winutil
+from . import autostart, winutil
 
 log = logging.getLogger(__name__)
 
 # Windows process creation flags (so children survive after we exit and no console flashes).
-_DETACHED_PROCESS = 0x00000008
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_NO_WINDOW = 0x08000000
 
@@ -72,6 +71,24 @@ def launch_one(item: dict, as_admin: bool, hwnd: int | None = None) -> str:
     args = (item.get("args") or "").strip()
     wd = _working_dir(item, exe)
 
+    if not as_admin and winutil.is_elevated():
+        if exe.lower().endswith(_DIRECT_EXTS):
+            ok = winutil.spawn_as_desktop_user(exe, build_cmdline(exe, args), wd)
+        else:
+            # File associations require ShellExecute in an unelevated process.
+            # Reuse our entry point as a small helper, before GUI/single-instance
+            # setup, and propagate its ShellExecute result via its exit code.
+            helper = autostart.launch_argv() + [
+                "--shell-launch", exe, f"--shell-args={args}", f"--shell-cwd={wd}",
+            ]
+            ok = winutil.spawn_as_desktop_user(
+                helper[0], subprocess.list2cmdline(helper), wd, wait_timeout_ms=30000
+            )
+        if ok:
+            return "launched"
+        log.warning("Unelevated launch failed for %s; refusing an elevated fallback", exe)
+        return "failed"
+
     if as_admin or not exe.lower().endswith(_DIRECT_EXTS):
         verb = "runas" if as_admin else "open"
         try:
@@ -89,18 +106,11 @@ def launch_one(item: dict, as_admin: bool, hwnd: int | None = None) -> str:
 
     cmdline = build_cmdline(exe, args)
 
-    # Admin-mode autostart runs ShutStart elevated; a plain child would inherit
-    # that token and silently ignore this item's unchecked "管理员" box.
-    if winutil.is_elevated() and winutil.spawn_as_desktop_user(exe, cmdline, wd):
-        return "launched"
-
     try:
         subprocess.Popen(
             cmdline,
             cwd=wd,
-            creationflags=_DETACHED_PROCESS
-            | _CREATE_NEW_PROCESS_GROUP
-            | _CREATE_NO_WINDOW,
+            creationflags=_CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW,
             close_fds=True,
         )
     except OSError as e:

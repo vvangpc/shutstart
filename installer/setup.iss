@@ -3,7 +3,7 @@
 ; Output: dist\ShutStart-Setup.exe
 
 #define MyAppName "ShutStart"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.5.0"
 #define MyAppPublisher "ShutStart"
 #define MyAppExeName "ShutStart.exe"
 

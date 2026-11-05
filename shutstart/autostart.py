@@ -65,7 +65,7 @@ def get_registered_path() -> str | None:
 
 
 def enable() -> None:
-    with winreg.OpenKey(
+    with winreg.CreateKeyEx(
         winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
     ) as k:
         winreg.SetValueEx(k, VALUE_NAME, 0, winreg.REG_SZ, launch_command())
@@ -77,7 +77,7 @@ def disable() -> None:
             winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
         ) as k:
             winreg.DeleteValue(k, VALUE_NAME)
-    except OSError:
+    except FileNotFoundError:
         pass
 
 

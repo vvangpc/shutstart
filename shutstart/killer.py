@@ -61,16 +61,17 @@ class ScanResult:
 class KillReport:
     killed: int = 0
     failed: int = 0
+    error: bool = False
 
 
 def scan(a_items: Iterable[dict]) -> ScanResult:
     """Map item_id -> matching psutil.Process list (by normalized exe name)."""
     items = list(a_items)
-    targets: dict[str, set[str]] = {}
+    targets: dict[str, list[str]] = {}
     for item in items:
         names = item_names(item)
-        if names:
-            targets[item["id"]] = names
+        for name in names:
+            targets.setdefault(name, []).append(item["id"])
 
     result = ScanResult(by_id={item["id"]: [] for item in items})
     if not targets:
@@ -83,9 +84,8 @@ def scan(a_items: Iterable[dict]) -> ScanResult:
             continue
         if not name:
             continue
-        for item_id, names in targets.items():
-            if name in names:
-                result.by_id[item_id].append(proc)
+        for item_id in targets.get(name, []):
+            result.by_id[item_id].append(proc)
     return result
 
 
@@ -121,15 +121,24 @@ def _collect(name_set: set[str], exclude: set[int]) -> dict[int, psutil.Process]
 
     tree: dict[int, psutil.Process] = {}
     for p in matched:
+        if p.pid in exclude:
+            continue
         try:
-            if p.pid not in exclude:
-                tree.setdefault(p.pid, p)
+            tree.setdefault(p.pid, p)
             for child in p.children(recursive=True):
                 if child.pid not in exclude:
                     tree.setdefault(child.pid, child)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return tree
+
+
+def _still_running(proc: psutil.Process) -> bool:
+    try:
+        return proc.is_running()
+    except (psutil.AccessDenied, OSError):
+        # An inaccessible survivor must not be reported as successfully closed.
+        return True
 
 
 def kill_by_names(
@@ -149,38 +158,43 @@ def kill_by_names(
 
     exclude = _self_pids()
     killed_pids: set[int] = set()
+    survivors: list[psutil.Process] = []
 
     for _ in range(max(1, rounds)):
-        procs = list(_collect(name_set, exclude).values())
+        batch = {p.pid: p for p in survivors if _still_running(p)}
+        batch.update(_collect(name_set, exclude))
+        procs = list(batch.values())
         if not procs:
             break
 
         # Freeze the whole batch first: a suspended guard can't notice its
         # partner dying and relaunch it while we work through the list.
-        for p in procs:
-            try:
-                p.suspend()
-            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-                pass
+        suspended: list[psutil.Process] = []
+        try:
+            for p in procs:
+                try:
+                    p.suspend()
+                    suspended.append(p)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    pass
 
-        for p in procs:
-            try:
-                p.kill()
-            except psutil.NoSuchProcess:
-                pass
-            except (psutil.AccessDenied, OSError):
-                pass
+            for p in procs:
+                try:
+                    p.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    pass
 
-        gone, alive = psutil.wait_procs(procs, timeout=wait_timeout)
+            gone, survivors = psutil.wait_procs(procs, timeout=wait_timeout)
+        finally:
+            # Balance only suspends we performed, even when waiting raises.
+            for p in suspended:
+                try:
+                    if _still_running(p):
+                        p.resume()
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    pass
         for p in gone:
             killed_pids.add(p.pid)
-
-        # Anything we couldn't kill must not be left frozen — un-suspend it.
-        for p in alive:
-            try:
-                p.resume()
-            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-                pass
 
         # Nothing died this round → the survivors are unkillable here (need
         # admin); further rounds would only spin. Stop.
@@ -188,6 +202,9 @@ def kill_by_names(
             break
 
     leftover = _collect(name_set, exclude)
+    # Children can become orphans after their matching parent exits. Keep
+    # tracking those Process objects (including PID identity) across rounds.
+    leftover.update({p.pid: p for p in survivors if _still_running(p)})
     report.killed = len(killed_pids)
     report.failed = len(leftover)
     if report.failed:

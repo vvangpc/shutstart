@@ -62,7 +62,7 @@ def clamp_countdown(value: Any) -> int:
     """Coerce an arbitrary value into the valid countdown range."""
     try:
         v = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_COUNTDOWN_SECONDS
     return max(COUNTDOWN_MIN, min(COUNTDOWN_MAX, v))
 
@@ -74,27 +74,30 @@ def new_item_id(prefix: str) -> str:
 
 def _quarantine(p: Path) -> None:
     """Move an unreadable config aside so the user's lists can be recovered by hand."""
-    backup = p.with_name(f"config.corrupt-{time.strftime('%Y%m%d-%H%M%S')}.json")
+    backup = p.with_name(
+        f"config.corrupt-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.json"
+    )
     try:
         os.replace(p, backup)
         log.warning("config.json was corrupt; moved to %s and reset to defaults", backup)
     except OSError:
         log.exception("Failed to back up corrupt config %s", p)
+        raise
 
 
 def load() -> dict[str, Any]:
     p = config_path()
-    if not p.exists():
-        cfg = default_config()
-        save(cfg)
-        return cfg
     try:
         with p.open("r", encoding="utf-8") as f:
             cfg = json.load(f)
+    except FileNotFoundError:
+        cfg = default_config()
+        save(cfg)
+        return cfg
     except OSError:
         # Transient read failure (locked by AV, etc.): don't overwrite the file.
-        log.exception("Failed to read %s; using defaults for this run", p)
-        return default_config()
+        log.exception("Failed to read %s; preserving the original config", p)
+        raise
     except (json.JSONDecodeError, UnicodeDecodeError):
         _quarantine(p)
         cfg = default_config()
@@ -156,7 +159,7 @@ def _migrate(cfg: dict[str, Any]) -> dict[str, Any]:
 
     # v1 → v2: add theme + window_state with safe defaults.
     theme = cfg.get("theme")
-    if theme not in VALID_THEMES:
+    if not isinstance(theme, str) or theme not in VALID_THEMES:
         cfg["theme"] = DEFAULT_THEME
     if not isinstance(cfg.get("window_state"), dict):
         cfg["window_state"] = {}
@@ -172,8 +175,19 @@ def _migrate(cfg: dict[str, Any]) -> dict[str, Any]:
         cfg["show_service_startups"] = False
 
     # v4 → v5: countdown can auto-execute instead of auto-cancel; unique ids.
-    if cfg.get("countdown_action") not in VALID_COUNTDOWN_ACTIONS:
+    action = cfg.get("countdown_action")
+    if not isinstance(action, str) or action not in VALID_COUNTDOWN_ACTIONS:
         cfg["countdown_action"] = COUNTDOWN_CANCEL
+
+    for key in ("autostart_enabled", "autostart_admin", "countdown_enabled"):
+        if not isinstance(cfg.get(key), bool):
+            cfg[key] = False
+
+    for item in cfg["a_list"] + cfg["b_list"]:
+        if not isinstance(item.get("display_name"), str):
+            item["display_name"] = "(未命名)"
+        if not isinstance(item.get("default_checked", True), bool):
+            item["default_checked"] = False
 
     for item in cfg["a_list"]:
         item.setdefault("default_checked", True)
@@ -186,8 +200,11 @@ def _migrate(cfg: dict[str, Any]) -> dict[str, Any]:
     for item in cfg["b_list"]:
         item.setdefault("default_checked", True)
         item.setdefault("default_admin", False)
-        item.setdefault("args", "")
-        item.setdefault("working_dir", "")
+        if not isinstance(item["default_admin"], bool):
+            item["default_admin"] = False
+        for key in ("exe_path", "args", "working_dir"):
+            if not isinstance(item.get(key), str):
+                item[key] = ""
 
     seen: set[str] = set()
     _ensure_unique_ids(cfg["a_list"], "a", seen)
@@ -199,13 +216,15 @@ def _migrate(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def get_window_size(cfg: dict[str, Any], dialog_name: str) -> tuple[int, int] | None:
     """Return (width, height) for the named dialog if remembered, else None."""
-    ws = cfg.get("window_state") or {}
+    ws = cfg.get("window_state")
+    if not isinstance(ws, dict):
+        return None
     size = ws.get(dialog_name)
     if not isinstance(size, (list, tuple)) or len(size) != 2:
         return None
     try:
         w, h = int(size[0]), int(size[1])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if w < 200 or h < 150 or w > 8000 or h > 6000:
         return None

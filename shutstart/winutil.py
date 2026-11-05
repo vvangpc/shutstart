@@ -83,6 +83,10 @@ _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 _kernel32.OpenProcess.restype = wt.HANDLE
 _kernel32.CloseHandle.argtypes = [wt.HANDLE]
 _kernel32.CloseHandle.restype = wt.BOOL
+_kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+_kernel32.WaitForSingleObject.restype = wt.DWORD
+_kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+_kernel32.GetExitCodeProcess.restype = wt.BOOL
 _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
 _kernel32.CreateMutexW.restype = wt.HANDLE
 _kernel32.ProcessIdToSessionId.argtypes = [wt.DWORD, ctypes.POINTER(wt.DWORD)]
@@ -199,14 +203,17 @@ def is_console_exe(path: str) -> bool:
         return False
 
 
-def spawn_as_desktop_user(application: str, cmdline: str, cwd: str | None) -> bool:
+def spawn_as_desktop_user(
+    application: str, cmdline: str, cwd: str | None, *, wait_timeout_ms: int | None = None
+) -> bool:
     """Start a program with the *shell's* (non-elevated) token.
 
     Used when ShutStart itself runs elevated (admin-mode autostart): a plain
     CreateProcess would hand every B-item our admin token, ignoring the item's
     "管理员" checkbox. Borrowing Explorer's token is the documented way to
     de-elevate (Aaron Margosis' RunAsDesktopUser). Returns False on any
-    failure so the caller can fall back to a normal launch.
+    failure; callers must not fall back to launching with the elevated token.
+    If requested, wait for a short-lived helper and require exit code zero.
     """
     hwnd = _user32.GetShellWindow()
     if not hwnd:
@@ -252,9 +259,19 @@ def spawn_as_desktop_user(application: str, cmdline: str, cwd: str | None) -> bo
         if not ok:
             log.info("CreateProcessWithTokenW failed: %s", ctypes.get_last_error())
             return False
-        _kernel32.CloseHandle(pi.hThread)
-        _kernel32.CloseHandle(pi.hProcess)
-        return True
+        try:
+            if wait_timeout_ms is None:
+                return True
+            if _kernel32.WaitForSingleObject(pi.hProcess, wait_timeout_ms) != 0:
+                log.warning("Desktop launch helper did not finish within %s ms", wait_timeout_ms)
+                return False
+            code = wt.DWORD()
+            return bool(
+                _kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code)) and code.value == 0
+            )
+        finally:
+            _kernel32.CloseHandle(pi.hThread)
+            _kernel32.CloseHandle(pi.hProcess)
     except OSError:
         log.exception("spawn_as_desktop_user failed")
         return False
