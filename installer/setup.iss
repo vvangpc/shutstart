@@ -57,8 +57,9 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
   ValueType: none; ValueName: "ShutStart"; Flags: uninsdeletevalue
 
 [Run]
+; Let Windows handle any elevation required by this executable's compatibility settings.
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--settings"; \
-  Description: "立即配置 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+  Description: "立即配置 {#MyAppName}"; Flags: shellexec postinstall skipifsilent
 
 [UninstallRun]
 ; Keep the old ID so an upgrade supersedes the earlier image-name-wide taskkill.
