@@ -4,10 +4,12 @@ use crate::{
 };
 use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 const GENERAL: i32 = 0;
 const CLOSE: i32 = 1;
@@ -22,6 +24,7 @@ struct OpenWindow {
 
 thread_local! {
     static OPEN: RefCell<Option<OpenWindow>> = const { RefCell::new(None) };
+    static PATH_REVISION: Cell<u64> = const { Cell::new(0) };
 }
 
 struct ProcessGroup {
@@ -33,13 +36,116 @@ struct ProcessGroup {
 struct Editor {
     lists: [Vec<Value>; 2],
     selected: [usize; 2],
-    initial_auto: (bool, bool),
-    first_run: bool,
+    auto: AutoForm,
     entries: Vec<inventory::Entry>,
     inventory_loaded: bool,
     processes: Vec<ProcessGroup>,
     picked: Vec<String>,
     picker_request: u64,
+    path_timer: slint::Timer,
+}
+
+// One worker for the entire application, including repeated opens of Settings.
+// A slow network path may still be in flight; only the newest pending edit matters.
+struct LatestWorker<T> {
+    pending: Arc<Mutex<Option<T>>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl<T: Send + 'static> LatestWorker<T> {
+    fn new(name: &str, mut run: impl FnMut(T) + Send + 'static) -> std::io::Result<Self> {
+        let pending = Arc::new(Mutex::new(None));
+        let work = Arc::clone(&pending);
+        let (wake, receiver) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                while receiver.recv().is_ok() {
+                    let job = work.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(job) = job {
+                        run(job);
+                    }
+                }
+            })?;
+        Ok(Self { pending, wake })
+    }
+
+    fn submit(&self, job: T) {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
+        let _ = self.wake.try_send(());
+    }
+}
+
+struct PathCheck {
+    window: slint::Weak<SettingsWindow>,
+    path: String,
+    revision: u64,
+}
+
+fn validate_path(ui: &SettingsWindow, timer: &slint::Timer) {
+    ui.set_path_missing(false);
+    timer.stop();
+    let revision = PATH_REVISION.with(|id| {
+        let next = id.get().wrapping_add(1);
+        id.set(next);
+        next
+    });
+    let path = ui.get_path().to_string();
+    if path.trim().is_empty() {
+        return;
+    }
+    let window = ui.as_weak();
+    timer.start(
+        slint::TimerMode::SingleShot,
+        Duration::from_millis(250),
+        move || {
+            static WORKER: OnceLock<std::io::Result<LatestWorker<PathCheck>>> = OnceLock::new();
+            let worker = WORKER.get_or_init(|| {
+                LatestWorker::new("settings-path-check", |job: PathCheck| {
+                    let missing = !launch::exists(&job.path);
+                    let _ = job.window.upgrade_in_event_loop(move |ui| {
+                        if PATH_REVISION.get() == job.revision
+                            && ui.get_page() == START
+                            && ui.get_selection() >= 0
+                            && ui.get_path().as_str() == job.path
+                        {
+                            ui.set_path_missing(missing);
+                        }
+                    });
+                })
+            });
+            match worker {
+                Ok(worker) => worker.submit(PathCheck {
+                    window: window.clone(),
+                    path: path.clone(),
+                    revision,
+                }),
+                Err(error) => {
+                    if let Some(ui) = window.upgrade() {
+                        ui.set_message(format!("无法检查程序路径：{error}").into());
+                    }
+                }
+            }
+        },
+    );
+}
+
+fn item_row(item: &Value, list: usize) -> SettingsItemRow {
+    let name = field(item, "display_name");
+    let detail = if list == 0 {
+        names(item).join("、")
+    } else {
+        field(item, "exe_path").to_owned()
+    };
+    SettingsItemRow {
+        name: if name.is_empty() {
+            "（未命名）"
+        } else {
+            name
+        }
+        .into(),
+        detail: detail.into(),
+    }
 }
 
 fn model<T: Clone + 'static>(rows: impl Iterator<Item = T>) -> ModelRc<T> {
@@ -94,26 +200,13 @@ impl Editor {
         let Some(list) = list_index(ui.get_page()) else {
             return;
         };
-        ui.set_items(model(self.lists[list].iter().map(|item| {
-            let name = field(item, "display_name");
-            let detail = if list == 0 {
-                names(item).join("、")
-            } else {
-                field(item, "exe_path").to_owned()
-            };
-            SettingsItemRow {
-                name: if name.is_empty() {
-                    "（未命名）"
-                } else {
-                    name
-                }
-                .into(),
-                detail: detail.into(),
-            }
-        })));
+        ui.set_items(model(
+            self.lists[list].iter().map(|item| item_row(item, list)),
+        ));
     }
 
     fn load_form(&mut self, ui: &SettingsWindow) {
+        self.path_timer.stop();
         self.rows(ui);
         ui.set_pending_name("".into());
         let page = ui.get_page();
@@ -133,25 +226,36 @@ impl Editor {
             ui.set_path(path.into());
             ui.set_arguments(field(item, "args").into());
             ui.set_directory(field(item, "working_dir").into());
-            ui.set_path_missing(!path.is_empty() && !launch::exists(path));
+            validate_path(ui, &self.path_timer);
             ui.set_admin(item["default_admin"].as_bool().unwrap_or(false));
         }
     }
 
     fn edit(&mut self, ui: &SettingsWindow) {
-        let page = ui.get_page();
-        if let Some(item) = self.current_mut(page) {
-            item["display_name"] = json!(ui.get_item_name().as_str());
-            item["default_checked"] = json!(ui.get_checked());
-            if page == START {
-                let path = ui.get_path();
+        let Some(list) = list_index(ui.get_page()) else {
+            return;
+        };
+        let row = self.selected[list];
+        let Some(item) = self.lists[list].get_mut(row) else {
+            return;
+        };
+        let name = ui.get_item_name();
+        let mut row_changed = name.as_str() != field(item, "display_name");
+        item["display_name"] = json!(name.as_str());
+        item["default_checked"] = json!(ui.get_checked());
+        if list == 1 {
+            let path = ui.get_path();
+            if field(item, "exe_path") != path.as_str() {
+                validate_path(ui, &self.path_timer);
                 item["exe_path"] = json!(path.as_str());
-                item["args"] = json!(ui.get_arguments().as_str());
-                item["working_dir"] = json!(ui.get_directory().as_str());
-                item["default_admin"] = json!(ui.get_admin());
-                ui.set_path_missing(!path.is_empty() && !launch::exists(&path));
+                row_changed = true;
             }
-            self.rows(ui);
+            item["args"] = json!(ui.get_arguments().as_str());
+            item["working_dir"] = json!(ui.get_directory().as_str());
+            item["default_admin"] = json!(ui.get_admin());
+        }
+        if row_changed {
+            ui.get_items().set_row_data(row, item_row(item, list));
         }
     }
 
@@ -186,16 +290,52 @@ impl Editor {
     }
 
     fn refresh_entries(&mut self, ui: &SettingsWindow) {
-        match inventory::list() {
-            Ok(entries) => {
-                self.entries = entries;
-                self.inventory_loaded = true;
-                ui.set_active_startup(-1);
-                ui.set_message("".into());
-            }
-            Err(e) => ui.set_message(format!("读取启动项失败：{e}").into()),
+        if ui.get_inventory_loading() {
+            return;
         }
-        self.filter_entries(ui);
+        static WORKER: OnceLock<std::io::Result<LatestWorker<slint::Weak<SettingsWindow>>>> =
+            OnceLock::new();
+        let worker = WORKER.get_or_init(|| {
+            LatestWorker::new(
+                "startup-inventory",
+                |window: slint::Weak<SettingsWindow>| {
+                    let entries = inventory::list();
+                    let _ = window.upgrade_in_event_loop(move |ui| {
+                        OPEN.with_borrow(|open| {
+                            let Some(open) = open else { return };
+                            if !std::ptr::eq(open._ui.window(), ui.window()) {
+                                return;
+                            }
+                            let mut editor = open.editor.borrow_mut();
+                            ui.set_inventory_loading(false);
+                            match entries {
+                                Ok(rows) => {
+                                    editor.entries = rows;
+                                    editor.inventory_loaded = true;
+                                    editor.filter_entries(&ui);
+                                }
+                                Err(error) if ui.get_page() == INVENTORY => {
+                                    ui.set_message(format!("读取启动项失败：{error}").into())
+                                }
+                                Err(error) => config::log(&format!("读取启动项失败：{error}")),
+                            }
+                        })
+                    });
+                },
+            )
+        });
+        match worker {
+            Ok(worker) => {
+                self.entries.clear();
+                self.inventory_loaded = false;
+                self.filter_entries(ui);
+                ui.set_active_startup(-1);
+                ui.set_inventory_loading(true);
+                ui.set_message("".into());
+                worker.submit(ui.as_weak());
+            }
+            Err(error) => ui.set_message(format!("无法读取启动项：{error}").into()),
+        }
     }
 
     fn filter_entries(&self, ui: &SettingsWindow) {
@@ -291,7 +431,7 @@ impl Editor {
         });
     }
 
-    fn save(&mut self, ui: &SettingsWindow) -> bool {
+    fn save(&mut self, ui: &SettingsWindow) -> Result<Option<String>, String> {
         self.add_name(ui);
         let lists = match clean(&self.lists) {
             Ok(lists) => lists,
@@ -299,55 +439,117 @@ impl Editor {
                 self.selected[list] = row;
                 ui.set_page(if list == 0 { CLOSE } else { START });
                 self.load_form(ui);
-                ui.set_message(message.into());
-                return false;
+                return Err(message);
             }
         };
         let wanted = (ui.get_auto_on(), ui.get_auto_on() && ui.get_admin_on());
-        let mut warning = None;
-        let actual = if wanted != self.initial_auto || self.first_run {
-            match startup::apply(wanted.0, wanted.1) {
-                Ok(actual) => actual,
-                Err(e) => match startup::state() {
-                    Ok(actual) => {
-                        warning = Some(e);
-                        actual
-                    }
-                    Err(read) => {
-                        ui.set_message(
-                            format!("修改自启失败：{e}。读取当前状态失败：{read}").into(),
-                        );
-                        return false;
-                    }
-                },
-            }
-        } else {
-            wanted
-        };
-        self.initial_auto = actual;
-        self.first_run = false;
-        ui.set_auto_on(actual.0);
-        ui.set_admin_on(actual.1);
         let changes = json!({
-            "a_list": lists[0], "b_list": lists[1], "autostart_enabled": actual.0,
-            "autostart_admin": actual.1, "countdown_enabled": ui.get_timer_on(),
+            "a_list": lists[0], "b_list": lists[1], "countdown_enabled": ui.get_timer_on(),
             "countdown_seconds": ui.get_seconds(), "countdown_action": if ui.get_action_index() == 1 { "execute" } else { "cancel" }
         });
-        if let Err(e) = config::update(&changes) {
-            ui.set_message(format!("保存配置失败：{e}").into());
-            return false;
-        }
-        if let Some(warning) = warning {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title("开机自启")
-                .set_description(warning)
-                .show();
-        }
-        true
+        persist_settings(
+            changes,
+            self.auto.observed,
+            self.auto.request(wanted),
+            |patch| config::update(patch).map(|_| ()),
+            startup::apply,
+            startup::state,
+        )
     }
 }
 
+type AutoMode = (bool, bool);
+
+struct AutoForm {
+    initial: AutoMode,
+    observed: Option<AutoMode>,
+    first_run_default: bool,
+}
+
+impl AutoForm {
+    fn new(
+        observed: Option<AutoMode>,
+        configured: AutoMode,
+        empty_lists: bool,
+        soft_disabled: impl FnOnce() -> Result<bool, String>,
+    ) -> Self {
+        let mut initial = observed.unwrap_or(configured);
+        let mut first_run_default = false;
+        if empty_lists && configured.0 && !observed.is_some_and(|mode| mode.0) {
+            // Respect a disabled Task Manager switch even for an empty profile.
+            match soft_disabled() {
+                Ok(false) => {
+                    initial.0 = true;
+                    first_run_default = true;
+                }
+                Ok(true) => initial = (false, false),
+                Err(error) => config::log(&format!("读取普通自启启用标记失败：{error}")),
+            }
+        }
+        Self {
+            initial,
+            observed,
+            first_run_default,
+        }
+    }
+
+    fn request(&self, wanted: AutoMode) -> Option<AutoMode> {
+        (self.observed != Some(wanted)
+            && (wanted != self.initial || (self.first_run_default && wanted.0)))
+            .then_some(wanted)
+    }
+
+    fn inventory_toggled(&mut self, wanted: AutoMode, run_enabled: bool) -> AutoMode {
+        let unchanged = wanted == self.initial;
+        let admin = self.observed.unwrap_or(self.initial).1;
+        self.initial = (admin || run_enabled, admin);
+        if self.observed.is_some() {
+            self.observed = Some(self.initial);
+        }
+        self.first_run_default = false;
+        if unchanged { self.initial } else { wanted }
+    }
+}
+
+fn persist_settings(
+    mut changes: Value,
+    observed: Option<AutoMode>,
+    request: Option<AutoMode>,
+    mut write: impl FnMut(&Value) -> Result<(), String>,
+    apply: impl FnOnce(bool, bool) -> Result<AutoMode, String>,
+    read: impl FnOnce() -> Result<AutoMode, String>,
+) -> Result<Option<String>, String> {
+    if request.is_none()
+        && let Some((enabled, admin)) = observed
+    {
+        changes["autostart_enabled"] = json!(enabled);
+        changes["autostart_admin"] = json!(admin);
+    }
+    // Commit user edits before touching Windows. A failed config write must not
+    // alter the OS; an unavailable scheduler must not discard the saved lists.
+    write(&changes).map_err(|e| format!("保存配置失败：{e}"))?;
+    let Some((enabled, admin)) = request else {
+        return Ok(None);
+    };
+    let (actual, mut messages) = match apply(enabled, admin) {
+        Ok(mode) => (mode, vec![]),
+        Err(error) => match read() {
+            Ok(mode) => (mode, vec![error]),
+            Err(query_error) => {
+                return Ok(Some(format!(
+                    "修改自启失败：{error}。读取当前状态失败：{query_error}。已保留原自启配置。"
+                )));
+            }
+        },
+    };
+    let patch = json!({"autostart_enabled":actual.0, "autostart_admin":actual.1});
+    if let Err(error) = write(&patch) {
+        messages.push(format!(
+            "软件清单已保存，记录 Windows 自启状态失败：{error}"
+        ));
+    }
+    Ok((!messages.is_empty()).then(|| messages.join("\n")))
+}
 fn group_processes(processes: impl Iterator<Item = (String, bool)>) -> Vec<ProcessGroup> {
     let mut groups = BTreeMap::new();
     for (name, system) in processes.filter(|(name, _)| !name.is_empty()) {
@@ -470,32 +672,25 @@ pub fn open(on_closed: impl Fn(bool) + 'static) -> Result<(), String> {
     let cfg = config::load()?;
     let lists = ["a_list", "b_list"].map(|key| cfg[key].as_array().cloned().unwrap_or_default());
     let first_run = lists.iter().all(Vec::is_empty);
-    let (initial_auto, startup_error) = match startup::state() {
-        Ok((enabled, admin)) => (
-            (
-                enabled || (first_run && cfg["autostart_enabled"] == true),
-                admin,
-            ),
-            None,
-        ),
-        Err(err) => (
-            (
-                cfg["autostart_enabled"] == true,
-                cfg["autostart_admin"] == true,
-            ),
-            Some(err),
-        ),
-    };
+    let startup_state = startup::state();
+    let enabled = cfg["autostart_enabled"] == true;
+    let auto = AutoForm::new(
+        startup_state.as_ref().ok().copied(),
+        (enabled, enabled && cfg["autostart_admin"] == true),
+        first_run,
+        startup::run_soft_disabled,
+    );
+    let initial_auto = auto.initial;
     let mut editor = Editor {
         lists,
         selected: [0, 0],
-        initial_auto,
-        first_run,
+        auto,
         entries: Vec::new(),
         inventory_loaded: false,
         processes: Vec::new(),
         picked: Vec::new(),
         picker_request: 0,
+        path_timer: slint::Timer::default(),
     };
     let ui = SettingsWindow::new().map_err(|e| e.to_string())?;
     ui.set_first_run(first_run);
@@ -508,7 +703,7 @@ pub fn open(on_closed: impl Fn(bool) + 'static) -> Result<(), String> {
     ui.set_admin_on(initial_auto.1);
     ui.set_page(if first_run { CLOSE } else { GENERAL });
     editor.load_form(&ui);
-    if let Some(e) = startup_error {
+    if let Err(e) = startup_state {
         ui.set_message(format!("读取自启状态失败：{e}").into());
     }
     if let Some((w, h)) = config::size(&cfg, SIZE_KEY) {
@@ -602,7 +797,10 @@ pub fn open(on_closed: impl Fn(bool) + 'static) -> Result<(), String> {
             }
         }
     });
-    handle!(on_browse, |u, e| {
+    let weak = ui.as_weak();
+    let edit_after_browse = Rc::clone(&editor);
+    ui.on_browse(move || {
+        let Some(u) = weak.upgrade() else { return };
         match browse_file() {
             Ok(Some(path)) => {
                 let path = path.to_string_lossy();
@@ -610,7 +808,7 @@ pub fn open(on_closed: impl Fn(bool) + 'static) -> Result<(), String> {
                 if u.get_item_name().is_empty() {
                     u.set_item_name(stem(&path).into());
                 }
-                e.edit(u);
+                edit_after_browse.borrow_mut().edit(&u);
             }
             Ok(None) => {}
             Err(err) => u.set_message(err.into()),
@@ -671,6 +869,12 @@ pub fn open(on_closed: impl Fn(bool) + 'static) -> Result<(), String> {
             match inventory::set_enabled(entry, on) {
                 Ok(()) => {
                     entry.enabled = on;
+                    if entry.is_shutstart_run() {
+                        let wanted = (u.get_auto_on(), u.get_auto_on() && u.get_admin_on());
+                        let (enabled, admin) = e.auto.inventory_toggled(wanted, on);
+                        u.set_auto_on(enabled);
+                        u.set_admin_on(admin);
+                    }
                     u.set_message("".into());
                 }
                 Err(err) => u.set_message(format!("{}：{err}", entry.name).into()),
@@ -714,9 +918,23 @@ pub fn open(on_closed: impl Fn(bool) + 'static) -> Result<(), String> {
         closed(saved);
     });
     let accept = Rc::clone(&finish);
-    handle!(on_save, |u, e| {
-        if e.save(u) {
-            accept(u, true);
+    let weak = ui.as_weak();
+    let save_editor = Rc::clone(&editor);
+    ui.on_save(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let result = save_editor.borrow_mut().save(&ui);
+        match result {
+            Ok(warning) => {
+                accept(&ui, true);
+                if let Some(warning) = warning {
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_title("开机自启")
+                        .set_description(warning)
+                        .show();
+                }
+            }
+            Err(e) => ui.set_message(e.into()),
         }
     });
     let cancel = Rc::clone(&finish);
@@ -746,6 +964,138 @@ pub fn open(on_closed: impl Fn(bool) + 'static) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_profile_respects_soft_disable_and_preserves_the_new_user_default() {
+        for observed in [Some((false, false)), None] {
+            let form = AutoForm::new(observed, (true, false), true, || Ok(true));
+            assert_eq!(form.initial, (false, false));
+            assert_eq!(form.request(form.initial), None);
+            assert_eq!(form.request((true, false)), Some((true, false)));
+
+            let new_user = AutoForm::new(observed, (true, false), true, || Ok(false));
+            assert_eq!(new_user.initial, (true, false));
+            assert_eq!(new_user.request(new_user.initial), Some((true, false)));
+        }
+    }
+
+    #[test]
+    fn inventory_switch_updates_general_without_discarding_unsaved_choices() {
+        let normal = (true, false);
+        let admin = (true, true);
+        let off = (false, false);
+        let mut form = AutoForm::new(Some(normal), normal, false, || unreachable!());
+        assert_eq!(form.inventory_toggled(normal, false), off);
+        assert_eq!(form.observed, Some(off));
+        assert_eq!(form.request(off), None);
+        assert_eq!(form.inventory_toggled(admin, true), admin);
+        assert_eq!(form.observed, Some(normal));
+        assert_eq!(form.request(admin), Some(admin));
+
+        let mut elevated = AutoForm::new(Some(admin), admin, false, || unreachable!());
+        assert_eq!(elevated.inventory_toggled(admin, false), admin);
+        assert_eq!(elevated.request(admin), None);
+
+        let mut unknown = AutoForm::new(None, normal, false, || unreachable!());
+        assert_eq!(unknown.inventory_toggled(normal, false), off);
+        assert_eq!(unknown.observed, None);
+        assert_eq!(unknown.request(off), None);
+    }
+
+    #[test]
+    fn scheduler_outage_keeps_saved_lists_and_omits_unverified_autostart_fields() {
+        let changes = json!({"a_list":[{"display_name":"One"}],"countdown_seconds":71});
+        let mut writes = Vec::new();
+        let warning = persist_settings(
+            changes.clone(),
+            Some((true, true)),
+            Some((false, false)),
+            |patch| {
+                writes.push(patch.clone());
+                Ok(())
+            },
+            |_, _| Err("不可用".into()),
+            || Err("无法查询".into()),
+        )
+        .unwrap();
+        assert!(warning.unwrap().contains("无法查询"));
+        assert_eq!(writes, [changes]);
+    }
+
+    #[test]
+    fn partial_autostart_change_persists_the_observed_state() {
+        let mut writes = Vec::new();
+        let warning = persist_settings(
+            json!({}),
+            None,
+            Some((true, true)),
+            |patch| {
+                writes.push(patch.clone());
+                Ok(())
+            },
+            |_, _| Err("授权取消".into()),
+            || Ok((true, false)),
+        )
+        .unwrap();
+        assert_eq!(warning.as_deref(), Some("授权取消"));
+        assert_eq!(
+            writes,
+            [
+                json!({}),
+                json!({"autostart_enabled":true,"autostart_admin":false})
+            ]
+        );
+    }
+
+    #[test]
+    fn write_failure_preserves_system_autostart_and_unchanged_unknown_state_is_not_overwritten() {
+        let failed = persist_settings(
+            json!({}),
+            Some((true, false)),
+            Some((true, true)),
+            |_| Err("文件被锁定".into()),
+            |_, _| panic!("不应修改系统"),
+            || panic!("不应查询系统"),
+        );
+        assert!(failed.unwrap_err().contains("文件被锁定"));
+        persist_settings(
+            json!({}),
+            None,
+            None,
+            |patch| {
+                assert_eq!(*patch, json!({}));
+                Ok(())
+            },
+            |_, _| panic!("不应修改系统"),
+            || panic!("不应查询系统"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn slow_validation_runs_only_one_queued_replacement() {
+        let (started, seen) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let worker = LatestWorker::new("path-test", move |n: u32| {
+            started.send(n).unwrap();
+            if n == 1 {
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        })
+        .unwrap();
+        worker.submit(1);
+        assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+        for n in 2..=100 {
+            worker.submit(n);
+        }
+        release.send(()).unwrap();
+        assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), 100);
+        drop(worker);
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
 
     #[test]
     fn editing_lists_preserves_extra_fields_and_fills_names() {

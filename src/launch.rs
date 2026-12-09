@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
-    Foundation::{ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0},
+    Foundation::{ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::{
         GetTokenInformation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
         TokenElevation,
@@ -228,8 +228,10 @@ fn desktop_launch(path: &Path, args: &str, cwd: &Path) -> Result<(), String> {
         }
         let _thread = OwnedHandle::from_raw_handle(pi.hThread);
         let _process = OwnedHandle::from_raw_handle(pi.hProcess);
-        if WaitForSingleObject(pi.hProcess, 30_000) != WAIT_OBJECT_0 {
-            return Err("等待普通权限启动结果超时".into());
+        match WaitForSingleObject(pi.hProcess, 30_000) {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => return Err("等待普通权限启动结果超时，程序可能仍会启动".into()),
+            _ => return Err(io::Error::last_os_error().to_string()),
         }
         let mut code = 1;
         if GetExitCodeProcess(pi.hProcess, &mut code) == 0 {
@@ -244,8 +246,13 @@ fn desktop_launch(path: &Path, args: &str, cwd: &Path) -> Result<(), String> {
 
 pub fn start(path: &str, args: &str, cwd: &str, admin: bool) -> Result<String, String> {
     let path = resolve(path)?;
-    if !path.is_file() {
-        return Err(format!("文件不存在：{}", path.display()));
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(format!("启动目标不是文件：{}", path.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(format!("文件不存在：{}", path.display()));
+        }
+        Err(err) => return Err(format!("无法访问启动目标 {}：{err}", path.display())),
     }
     if args.contains('\0') {
         return Err("参数中含有空字符".into());
@@ -367,7 +374,10 @@ mod tests {
         assert!(!direct(Path::new("example.bat")));
         assert!(exists(r#""%SystemRoot%\System32\cmd.exe""#));
         assert!(!exists(r"C:\nonexistent-shutstart-regression-file.exe"));
-        assert!(start("missing-shutstart-regression-file", "", "", false).is_err());
+        let missing = start("missing-shutstart-regression-file", "", "", false).unwrap_err();
+        assert!(missing.contains("文件不存在"));
+        let directory = start(r"%SystemRoot%\System32", "", "", false).unwrap_err();
+        assert!(directory.contains("启动目标不是文件"));
         assert_eq!(helper(&["--settings".into()]), None);
         assert_eq!(helper(&["--shell-launch".into()]), Some(1));
     }

@@ -1,4 +1,7 @@
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::{
+    fs::OpenOptionsExt,
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -12,6 +15,7 @@ use windows_sys::Win32::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         SECURITY_ATTRIBUTES,
     },
+    Storage::FileSystem::SECURITY_IDENTIFICATION,
     System::{
         Memory::{
             CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, OpenFileMappingW,
@@ -31,10 +35,11 @@ use windows_sys::Win32::{
 };
 
 pub struct Guard {
-    _mutex: OwnedHandle,
     _pid_map: OwnedHandle,
     stop: Arc<OwnedHandle>,
     worker: Option<std::thread::JoinHandle<()>>,
+    // Drop this last so a new owner cannot see the old activation resources.
+    _mutex: OwnedHandle,
 }
 
 impl Drop for Guard {
@@ -164,41 +169,48 @@ fn acquire_named(key: &str) -> Result<Option<Guard>, String> {
     let mutex_name = wide(&format!("Local\\{key}"));
     let map_name = wide(&format!("Local\\{key}-Owner"));
     let event_name = wide(&format!("Local\\{key}-Activate"));
-    let raw = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
-    let error = unsafe { GetLastError() };
-    let mutex = (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) });
-    if error == ERROR_ALREADY_EXISTS || (raw.is_null() && error == ERROR_ACCESS_DENIED) {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(owner) = owner_pid(&map_name) {
-                unsafe {
-                    AllowSetForegroundWindow(owner);
-                    let event = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
-                    if !event.is_null() {
-                        let _event = OwnedHandle::from_raw_handle(event);
-                        if SetEvent(event) != 0 {
-                            return Ok(None);
-                        }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mutex = loop {
+        let raw = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
+        let error = unsafe { GetLastError() };
+        if !raw.is_null() {
+            let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+            if error != ERROR_ALREADY_EXISTS {
+                break handle;
+            }
+            // Do not keep the old mutex alive while its owner is shutting down.
+        } else if error != ERROR_ACCESS_DENIED {
+            return Err(std::io::Error::from_raw_os_error(error as i32).to_string());
+        }
+        if let Some(owner) = owner_pid(&map_name) {
+            unsafe {
+                AllowSetForegroundWindow(owner);
+                let event = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
+                if !event.is_null() {
+                    let _event = OwnedHandle::from_raw_handle(event);
+                    if SetEvent(event) != 0 {
+                        return Ok(None);
                     }
                 }
-            } else if let Ok(mut pipe) = std::fs::OpenOptions::new()
-                .write(true)
-                .open(format!(r"\\.\pipe\{key}"))
-            {
-                // A v1.5.0 instance can still own the mutex during an upgrade.
-                unsafe {
-                    AllowSetForegroundWindow(u32::MAX);
-                }
-                let _ = pipe.write_all(b"activate");
+            }
+        } else if let Ok(mut pipe) = std::fs::OpenOptions::new()
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(format!(r"\\.\pipe\{key}"))
+        {
+            // A v1.5.0 instance can still own the mutex during an upgrade.
+            unsafe {
+                AllowSetForegroundWindow(u32::MAX);
+            }
+            if pipe.write_all(b"activate").is_ok() {
                 return Ok(None);
             }
-            if Instant::now() >= deadline {
-                return Ok(None);
-            }
-            std::thread::sleep(Duration::from_millis(75));
         }
-    }
-    let mutex = mutex.ok_or_else(|| std::io::Error::from_raw_os_error(error as i32).to_string())?;
+        if Instant::now() >= deadline {
+            return Err("已有实例未响应，请稍后再次打开 ShutStart。".into());
+        }
+        std::thread::sleep(Duration::from_millis(75));
+    };
     // Elevated and ordinary instances share only a read-only PID and a
     // one-bit activation request within this desktop session.
     let map_security = Descriptor::for_interactive_user("GR")?;
@@ -267,6 +279,22 @@ fn acquire_named(key: &str) -> Result<Option<Guard>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_launch_can_take_over_when_the_old_owner_exits_before_activation() {
+        let key = format!("ShutStart-Exit-Test-{}", std::process::id());
+        let name = wide(&format!("Local\\{key}"));
+        let raw = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+        assert!(!raw.is_null());
+        let old = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(old);
+        });
+        let new_owner = acquire_named(&key).unwrap();
+        closing.join().unwrap();
+        assert!(new_owner.is_some());
+    }
 
     #[test]
     fn second_instance_signals_owner_and_releases_objects_on_exit() {

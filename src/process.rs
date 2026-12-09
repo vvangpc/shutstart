@@ -352,6 +352,16 @@ impl Target {
     fn matches(&self, handle: &OwnedHandle) -> bool {
         self.created.is_some() && birth(handle) == self.created && same_image(handle, &self.name)
     }
+
+    fn verified_parent_birth(&self) -> Option<u64> {
+        let handle = self.handle.as_ref()?;
+        // A PID from the snapshot may already refer to a different executable.
+        // Its children must never be included in the selected application's tree.
+        if self.exited() || !same_image(handle, &self.name) {
+            return None;
+        }
+        self.created
+    }
 }
 
 fn collect(entries: &[Entry], names: &HashSet<String>, targets: &mut HashMap<u32, Target>) {
@@ -369,7 +379,7 @@ fn collect(entries: &[Entry], names: &HashSet<String>, targets: &mut HashMap<u32
         if !expanded.insert(parent) {
             continue;
         }
-        let Some(parent_birth) = targets[&parent].created else {
+        let Some(parent_birth) = targets[&parent].verified_parent_birth() else {
             continue;
         };
         for entry in entries
@@ -465,6 +475,18 @@ fn close_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_entry_cannot_expand_an_unrelated_process_tree() {
+        let mut entry = snapshot()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.pid == std::process::id())
+            .unwrap();
+        assert!(Target::inspect(&entry).verified_parent_birth().is_some());
+        entry.name = "name-from-stale-snapshot.exe".into();
+        assert_eq!(Target::inspect(&entry).verified_parent_birth(), None);
+    }
 
     #[test]
     fn protects_own_tree_and_parent_but_not_siblings() {

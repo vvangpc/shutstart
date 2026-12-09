@@ -15,23 +15,24 @@ struct Item {
     chosen: bool,
     admin: bool,
     touched: bool,
-    count: usize,
+    // None until the first process scan or file check has completed.
+    count: Option<usize>,
     fresh_until: Option<Instant>,
 }
 
 impl Item {
-    fn new(data: Value, start: bool) -> Self {
+    fn new(data: Value) -> Self {
         Self {
             chosen: data["default_checked"] == true,
             admin: data["default_admin"] == true,
-            count: usize::from(start && launch::exists(text(&data, "exe_path"))),
+            count: None,
             data,
             touched: false,
             fresh_until: None,
         }
     }
     fn selected(&self) -> bool {
-        self.chosen && self.count > 0
+        self.chosen && self.count.is_some_and(|n| n > 0)
     }
     fn row(&self, start: bool) -> AppRow {
         let detail = if start {
@@ -40,17 +41,18 @@ impl Item {
             names(&self.data).join("、")
         };
         let note = match (start, self.count) {
-            (true, 0) => "找不到程序".into(),
-            (false, 0) => "未运行".into(),
-            (false, n) if self.fresh_until.is_some() => format!("刚检测到 · {n} 个进程"),
-            (false, n) => format!("{n} 个进程"),
+            (_, None) => "待检测".into(),
+            (true, Some(0)) => "找不到程序".into(),
+            (false, Some(0)) => "未运行".into(),
+            (false, Some(n)) if self.fresh_until.is_some() => format!("刚检测到 · {n} 个进程"),
+            (false, Some(n)) => format!("{n} 个进程"),
             _ => String::new(),
         };
         AppRow {
             name: text(&self.data, "display_name").into(),
             detail: detail.into(),
             note: note.into(),
-            active: self.count > 0,
+            active: self.count.is_some_and(|n| n > 0),
             chosen: self.chosen,
             admin: self.admin,
             problem: false,
@@ -80,6 +82,36 @@ struct Report {
     result: Result<String, String>,
 }
 type Counts = HashMap<String, usize>;
+struct Snapshot {
+    processes: Counts,
+    paths: HashMap<String, bool>,
+}
+
+fn scan_items(check_processes: bool, paths: Vec<String>) -> Result<Snapshot, String> {
+    // A disconnected UNC share may take a long time to answer. Check file
+    // availability off the UI thread and take the process snapshot last.
+    let paths = paths
+        .into_iter()
+        .map(|path| {
+            let exists = launch::exists(&path);
+            (path, exists)
+        })
+        .collect();
+    let mut processes = Counts::new();
+    if check_processes {
+        for (pid, name) in process::list()? {
+            if pid != std::process::id() && pid > 4 {
+                *processes.entry(process::norm(&name)).or_default() += 1;
+            }
+        }
+    }
+    Ok(Snapshot { processes, paths })
+}
+
+struct PendingScan {
+    result: Receiver<Result<Snapshot, String>>,
+    obsolete: bool,
+}
 type Job = (bool, Value, bool);
 #[derive(PartialEq)]
 enum Phase {
@@ -104,38 +136,36 @@ struct State {
     seconds: u64,
     next_tick: Instant,
     next_scan: Instant,
-    initial: bool,
-    scan: Option<Receiver<Result<Counts, String>>>,
+    scan_error: Option<String>,
+    scan: Option<PendingScan>,
     work: Option<Receiver<Vec<Report>>>,
-    notice: String,
     elevated: bool,
 }
 
 impl State {
     fn new(cfg: Value) -> Self {
-        let items = |key: &str, start| {
+        let items = |key: &str| {
             cfg[key]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .cloned()
-                .map(|v| Item::new(v, start))
+                .map(Item::new)
                 .collect()
         };
         let now = Instant::now();
         let mut s = Self {
-            close: items("a_list", false),
-            start: items("b_list", true),
+            close: items("a_list"),
+            start: items("b_list"),
             cfg,
             phase: Phase::Idle,
             paused: false,
             seconds: 0,
             next_tick: now,
             next_scan: now,
-            initial: true,
+            scan_error: None,
             scan: None,
             work: None,
-            notice: String::new(),
             elevated: unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 },
         };
         s.reset();
@@ -145,25 +175,65 @@ impl State {
         self.seconds = self.cfg["countdown_seconds"].as_u64().unwrap_or(60);
         self.next_tick = Instant::now() + Duration::from_secs(1);
     }
+    fn reload(&mut self, cfg: Value) {
+        // Keep at most one outstanding scan even when settings are saved
+        // repeatedly while a network path is timing out.
+        let mut scan = self.scan.take();
+        if let Some(pending) = &mut scan {
+            pending.obsolete = true;
+        }
+        *self = Self::new(cfg);
+        self.scan = scan;
+    }
+    fn scan_ready(&self) -> bool {
+        self.scan_error.is_none()
+            && self
+                .close
+                .iter()
+                .chain(&self.start)
+                .all(|i| i.count.is_some())
+    }
+    fn refresh(&mut self) {
+        if let Some(pending) = &mut self.scan {
+            pending.obsolete = true;
+        }
+        for item in self.close.iter_mut().chain(&mut self.start) {
+            item.count = None;
+            item.fresh_until = None;
+        }
+        self.next_scan = Instant::now();
+    }
     fn begin_scan(&mut self) {
-        if self.scan.is_some() || self.close.is_empty() {
+        if self.scan.is_some() {
             return;
         }
+        let mut paths: Vec<_> = self
+            .start
+            .iter()
+            .filter(|i| self.scan_error.is_some() || i.count.is_none())
+            .map(|i| text(&i.data, "exe_path").to_owned())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
         self.next_scan = Instant::now() + Duration::from_secs(2);
+        let check_processes = !self.close.is_empty();
+        if !check_processes && paths.is_empty() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
-        self.scan = Some(rx);
-        thread::spawn(move || {
-            let result = process::list().map(|rows| {
-                let mut counts = Counts::new();
-                for (pid, name) in rows {
-                    if pid != std::process::id() && pid > 4 {
-                        *counts.entry(process::norm(&name)).or_default() += 1;
-                    }
-                }
-                counts
-            });
-            let _ = tx.send(result);
+        self.scan = Some(PendingScan {
+            result: rx,
+            obsolete: false,
         });
+        let worker_tx = tx.clone();
+        if let Err(e) = thread::Builder::new()
+            .name("item-scan".into())
+            .spawn(move || {
+                let _ = worker_tx.send(scan_items(check_processes, paths));
+            })
+        {
+            let _ = tx.send(Err(format!("无法启动检测任务：{e}")));
+        }
     }
     fn update_counts(&mut self, counts: &Counts, now: Instant) -> bool {
         let mut changed = false;
@@ -175,18 +245,51 @@ impl State {
             matches.sort();
             matches.dedup();
             let count = matches.iter().filter_map(|name| counts.get(name)).sum();
-            if count != item.count {
+            if item.count != Some(count) {
                 if count == 0 {
                     item.fresh_until = None;
-                } else if item.count == 0 && !self.initial && item.chosen && !item.touched {
+                } else if item.count == Some(0) && item.chosen && !item.touched {
                     item.fresh_until = Some(now + Duration::from_secs(4));
                 }
-                item.count = count;
+                item.count = Some(count);
                 changed = true;
             }
         }
-        self.initial = false;
         changed
+    }
+    fn receive_scan(&mut self, now: Instant) -> bool {
+        let Some(scan) = &self.scan else {
+            return false;
+        };
+        let result = match scan.result.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("检测任务意外退出".into()),
+            Ok(result) => result,
+        };
+        let obsolete = scan.obsolete;
+        self.scan = None;
+        if obsolete {
+            self.next_scan = now;
+            return false;
+        }
+        match result {
+            Ok(snapshot) => {
+                let mut changed = self.scan_error.take().is_some();
+                changed |= self.update_counts(&snapshot.processes, now);
+                for item in &mut self.start {
+                    if let Some(&exists) = snapshot.paths.get(text(&item.data, "exe_path")) {
+                        let count = Some(usize::from(exists));
+                        changed |= count != item.count;
+                        item.count = count;
+                    }
+                }
+                changed
+            }
+            Err(e) => {
+                self.scan_error = Some(e);
+                true
+            }
+        }
     }
     fn render(&self, win: &MainWindow) {
         let n = self.close.iter().filter(|i| i.selected()).count();
@@ -202,24 +305,39 @@ impl State {
         win.set_close_rows(model(self.close.iter().map(|i| i.row(false)).collect()));
         win.set_start_rows(model(self.start.iter().map(|i| i.row(true)).collect()));
         win.set_close_sub(
-            format!(
-                "{} 个在运行",
-                self.close.iter().filter(|i| i.count > 0).count()
-            )
+            if self.close.iter().any(|item| item.count.is_none()) {
+                "待检测".into()
+            } else {
+                format!(
+                    "{} 个在运行",
+                    self.close
+                        .iter()
+                        .filter(|i| i.count.is_some_and(|n| n > 0))
+                        .count()
+                )
+            }
             .into(),
         );
         win.set_start_sub("按顺序依次启动".into());
         win.set_action(
-            match (n, m) {
-                (0, 0) => "未选择项目".into(),
-                (0, _) => format!("启动 {m} 项"),
-                (_, 0) => format!("关闭 {n} 项"),
-                _ => format!("关闭 {n} 项，启动 {m} 项"),
+            if !self.scan_ready() {
+                if self.scan_error.is_some() {
+                    "等待重新检测".into()
+                } else {
+                    "正在检测…".into()
+                }
+            } else {
+                match (n, m) {
+                    (0, 0) => "未选择项目".into(),
+                    (0, _) => format!("启动 {m} 项"),
+                    (_, 0) => format!("关闭 {n} 项"),
+                    _ => format!("关闭 {n} 项，启动 {m} 项"),
+                }
             }
             .into(),
         );
         win.set_interactive(self.phase == Phase::Idle && !self.paused);
-        win.set_can_run(n + m > 0);
+        win.set_can_run(self.scan_ready() && n + m > 0);
         win.set_finished(false);
         let admins = self
             .start
@@ -227,8 +345,8 @@ impl State {
             .filter(|i| i.admin && i.selected())
             .count();
         win.set_notice(
-            if !self.notice.is_empty() {
-                self.notice.clone()
+            if let Some(error) = &self.scan_error {
+                format!("检测失败，可点击刷新重试：{error}")
             } else if !self.elevated && admins > 0 {
                 format!("{admins} 个管理员程序会各弹一次 UAC 确认")
             } else {
@@ -246,6 +364,11 @@ impl State {
         }
         if self.cfg["countdown_enabled"] != true {
             win.set_status("倒计时已关闭".into());
+            win.set_fraction(0.);
+            return;
+        }
+        if self.cfg["countdown_action"] == "execute" && !self.scan_ready() {
+            win.set_status("等待检测完成".into());
             win.set_fraction(0.);
             return;
         }
@@ -273,7 +396,7 @@ impl State {
             .collect()
     }
     fn execute(&mut self, win: &MainWindow) {
-        if self.phase != Phase::Idle || self.paused {
+        if self.phase != Phase::Idle || self.paused || !self.scan_ready() {
             return;
         }
         let jobs = self.jobs();
@@ -289,32 +412,45 @@ impl State {
         win.set_fraction(0.);
         let (tx, rx) = mpsc::channel();
         self.work = Some(rx);
-        thread::spawn(move || {
-            let mut reports = Vec::with_capacity(jobs.len());
-            for (start, item, admin) in jobs {
-                let result = if start {
-                    launch::start(
-                        text(&item, "exe_path"),
-                        text(&item, "args"),
-                        text(&item, "working_dir"),
-                        admin,
-                    )
-                } else {
-                    process::close(&names(&item))
-                };
-                let name = text(&item, "display_name").to_owned();
-                config::log(&format!(
-                    "{name}：{}",
-                    result.as_ref().unwrap_or_else(|s| s)
-                ));
-                reports.push(Report {
-                    name,
-                    start,
-                    result,
-                });
-            }
-            let _ = tx.send(reports);
-        });
+        if let Err(e) = thread::Builder::new()
+            .name("item-execution".into())
+            .spawn(move || {
+                let mut reports = Vec::with_capacity(jobs.len());
+                for (start, item, admin) in jobs {
+                    let result = if start {
+                        launch::start(
+                            text(&item, "exe_path"),
+                            text(&item, "args"),
+                            text(&item, "working_dir"),
+                            admin,
+                        )
+                    } else {
+                        process::close(&names(&item))
+                    };
+                    let name = text(&item, "display_name").to_owned();
+                    config::log(&format!(
+                        "{name}：{}",
+                        result.as_ref().unwrap_or_else(|s| s)
+                    ));
+                    reports.push(Report {
+                        name,
+                        start,
+                        result,
+                    });
+                }
+                let _ = tx.send(reports);
+            })
+        {
+            self.work = None;
+            self.results(
+                win,
+                vec![Report {
+                    name: "执行任务".into(),
+                    start: false,
+                    result: Err(format!("无法启动后台任务：{e}")),
+                }],
+            );
+        }
     }
     fn results(&mut self, win: &MainWindow, reports: Vec<Report>) {
         let issues = reports.iter().filter(|r| r.result.is_err()).count();
@@ -396,24 +532,7 @@ impl State {
                     changed = true;
                 }
             }
-            if let Some(result) = self.scan.as_ref().and_then(|rx| match rx.try_recv() {
-                Ok(r) => Some(r),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("扫描任务意外退出".into())),
-                _ => None,
-            }) {
-                self.scan = None;
-                match result {
-                    Ok(counts) => {
-                        changed |= self.update_counts(&counts, now);
-                        changed |= !self.notice.is_empty();
-                        self.notice.clear();
-                    }
-                    Err(e) => {
-                        self.notice = format!("进程扫描失败：{e}");
-                        changed = true;
-                    }
-                }
-            }
+            changed |= self.receive_scan(now);
             if changed {
                 self.render(win);
             }
@@ -436,7 +555,9 @@ impl State {
         self.next_tick = now + Duration::from_secs(1);
         if self.paused
             || self.phase == Phase::Running
-            || (self.phase == Phase::Idle && self.cfg["countdown_enabled"] != true)
+            || (self.phase == Phase::Idle
+                && (self.cfg["countdown_enabled"] != true
+                    || (self.cfg["countdown_action"] == "execute" && !self.scan_ready())))
         {
             return Timeout::Wait;
         }
@@ -503,8 +624,9 @@ pub fn run(cfg: Value) -> Result<(), String> {
         s.reset();
         s.render(&w);
     });
-    bind!(on_refresh, |s, _w| {
-        s.begin_scan();
+    bind!(on_refresh, |s, w| {
+        s.refresh();
+        s.render(&w);
     });
     bind!(on_execute, |s, w| {
         s.execute(&w);
@@ -546,11 +668,21 @@ pub fn run(cfg: Value) -> Result<(), String> {
                     if st.phase == Phase::Idle {
                         if saved {
                             match config::load() {
-                                Ok(cfg) => *st = State::new(cfg),
+                                Ok(cfg) => st.reload(cfg),
                                 Err(e) => {
-                                    st.notice = e;
+                                    // Avoid executing a stale list after the user saved edits.
+                                    drop(st);
+                                    config::log(&e);
+                                    rfd::MessageDialog::new()
+                                        .set_title("无法重新载入设置")
+                                        .set_description(e)
+                                        .show();
+                                    let _ = slint::quit_event_loop();
+                                    return;
                                 }
                             }
+                        } else {
+                            st.refresh();
                         }
                         st.reset();
                     } else {
@@ -563,7 +695,16 @@ pub fn run(cfg: Value) -> Result<(), String> {
                     } else {
                         st.clock(&w);
                     }
-                    let _ = w.show();
+                    drop(st);
+                    if let Err(error) = w.show() {
+                        let error = format!("无法重新打开主窗口：{error}");
+                        config::log(&error);
+                        rfd::MessageDialog::new()
+                            .set_title("ShutStart")
+                            .set_description(error)
+                            .show();
+                        let _ = slint::quit_event_loop();
+                    }
                 }
             });
             if let Some(w) = weak.upgrade() {
@@ -615,8 +756,11 @@ mod tests {
         assert_eq!(state.tick(now), Timeout::Wait);
         assert_eq!(state.seconds, 1);
         state.paused = false;
+        assert_eq!(state.tick(now), Timeout::Wait);
+        assert_eq!(state.seconds, 1);
+        state.update_counts(&Counts::new(), now);
         assert_eq!(state.tick(now), Timeout::Exit);
-        state.close[0].count = 1;
+        state.close[0].count = Some(1);
         assert_eq!(state.tick(now), Timeout::Execute);
         state.phase = Phase::Running;
         assert_eq!(state.tick(now), Timeout::Wait);
@@ -653,6 +797,14 @@ mod tests {
         state.render(&win);
         assert!(!win.get_can_run());
         assert!(!win.get_start_rows().row_data(0).unwrap().active);
+        // Even if a launch item is known to exist, pending close rows must
+        // gate both the button and the execution callback.
+        state.start[0].count = Some(1);
+        state.render(&win);
+        assert!(!win.get_can_run());
+        state.execute(&win);
+        assert!(state.work.is_none());
+        state.start[0].count = Some(0);
         state.update_counts(&Counts::from([("fixture".into(), 1)]), Instant::now());
         state.render(&win);
         assert!(win.get_can_run());
@@ -689,12 +841,103 @@ mod tests {
             {"display_name":"另一个配置","process_names":["demo"],"default_checked":false}]});
         let mut state = State::new(cfg);
         state.update_counts(&Counts::from([("demo".into(), 2)]), Instant::now());
-        assert_eq!(state.close[0].count, 2);
+        assert_eq!(state.close[0].count, Some(2));
         assert_eq!(state.jobs().len(), 1);
         state.close[0].chosen = false;
         state.close[0].touched = true;
         state.update_counts(&Counts::new(), Instant::now());
         state.update_counts(&Counts::from([("demo".into(), 1)]), Instant::now());
         assert!(state.jobs().is_empty());
+    }
+
+    fn pending_scan() -> (mpsc::Sender<Result<Snapshot, String>>, PendingScan) {
+        let (send, result) = mpsc::channel();
+        (
+            send,
+            PendingScan {
+                result,
+                obsolete: false,
+            },
+        )
+    }
+
+    #[test]
+    fn failed_scan_pauses_auto_execution_and_successful_retry_includes_both_lists() {
+        let mut state = State::new(
+            json!({"countdown_enabled":true,"countdown_action":"execute",
+            "a_list":[{"process_names":["Demo.exe"],"default_checked":true}],
+            "b_list":[{"exe_path":"demo","default_checked":true}]}),
+        );
+        let now = Instant::now();
+        state.seconds = 1;
+        let (tx, scan) = pending_scan();
+        state.scan = Some(scan);
+        tx.send(Err("模拟检测失败".into())).unwrap();
+        assert!(state.receive_scan(now));
+        assert!(!state.scan_ready());
+        assert_eq!(state.tick(now), Timeout::Wait);
+        assert_eq!(state.seconds, 1);
+        let (tx, scan) = pending_scan();
+        state.scan = Some(scan);
+        tx.send(Ok(Snapshot {
+            processes: Counts::from([("demo".into(), 1)]),
+            paths: HashMap::from([("demo".into(), true)]),
+        }))
+        .unwrap();
+        assert!(state.receive_scan(now));
+        assert!(state.scan_ready());
+        assert!(state.scan_error.is_none());
+        assert_eq!(state.tick(now), Timeout::Execute);
+        assert_eq!(
+            state.jobs().iter().map(|job| job.0).collect::<Vec<_>>(),
+            vec![false, true]
+        );
+        // A failure on a subsequent scan must not silently run stale selections.
+        let (tx, scan) = pending_scan();
+        state.scan = Some(scan);
+        drop(tx);
+        assert!(state.receive_scan(now));
+        assert_eq!(state.tick(now), Timeout::Wait);
+        state.cfg["countdown_action"] = json!("cancel");
+        assert_eq!(state.tick(now), Timeout::Exit);
+    }
+
+    #[test]
+    fn manual_refresh_during_a_process_scan_rechecks_cached_paths() {
+        let mut state =
+            State::new(json!({"b_list":[{"exe_path":r"%SystemRoot%\System32\cmd.exe"}]}));
+        state.start[0].count = Some(0);
+        let (tx, scan) = pending_scan();
+        state.scan = Some(scan);
+        state.refresh();
+        assert!(!state.scan_ready());
+        drop(tx);
+        assert!(!state.receive_scan(Instant::now()));
+        state.begin_scan();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.receive_scan(Instant::now()) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.start[0].count, Some(1));
+    }
+
+    #[test]
+    fn config_reload_discards_old_scan_and_keeps_the_worker_count_bounded() {
+        let mut state = State::new(json!({"b_list":[{"exe_path":"old"}]}));
+        let (tx, scan) = pending_scan();
+        state.scan = Some(scan);
+        state.reload(json!({"b_list":[{"exe_path":"new"}]}));
+        state.begin_scan();
+        assert!(state.scan.as_ref().unwrap().obsolete);
+        tx.send(Ok(Snapshot {
+            processes: Counts::new(),
+            paths: HashMap::from([("old".into(), true)]),
+        }))
+        .unwrap();
+        assert!(!state.receive_scan(Instant::now()));
+        assert!(state.scan.is_none());
+        assert!(!state.scan_ready());
+        assert_eq!(state.start[0].count, None);
     }
 }

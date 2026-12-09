@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 static CONFIG_IO: Mutex<()> = Mutex::new(());
 static LOG_IO: Mutex<()> = Mutex::new(());
+const CONFIG_VERSION: i64 = 5;
 
 pub fn dir() -> Result<PathBuf, String> {
     let root = std::env::var_os("APPDATA")
@@ -63,7 +64,7 @@ fn migrate(mut cfg: Value) -> Value {
             *val = json!(false);
         }
     }
-    cfg["version"] = json!(5);
+    cfg["version"] = json!(CONFIG_VERSION);
     if !matches!(cfg["theme"].as_str(), Some("claude" | "mac")) {
         cfg["theme"] = json!("claude");
     }
@@ -140,7 +141,17 @@ fn save_to(path: &Path, cfg: &Value) -> io::Result<()> {
 fn load_from(path: &Path) -> io::Result<Value> {
     match fs::read(path) {
         Ok(bytes) => {
-            if let Ok(cfg @ Value::Object(_)) = serde_json::from_slice(&bytes) {
+            // Windows PowerShell and some text editors write UTF-8 with a BOM.
+            let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            if let Ok(cfg @ Value::Object(_)) = serde_json::from_slice(json) {
+                if let Some(version) = number(&cfg["version"])
+                    && version > CONFIG_VERSION
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("配置版本为 {version}，请使用支持该版本的 ShutStart 打开"),
+                    ));
+                }
                 return Ok(migrate(cfg));
             }
             fs::rename(
@@ -203,6 +214,34 @@ pub fn size(cfg: &Value, name: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_utf8_bom_does_not_reset_user_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let bytes = "\u{feff}{\"version\":4,\"a_list\":[{\"display_name\":\"编辑器\"}]}".as_bytes();
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            load_from(&path).unwrap()["a_list"][0]["display_name"],
+            "编辑器"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn newer_configuration_is_neither_downgraded_nor_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let bytes = br#"{"version":6,"a_list":{"items":[1,2]}}"#;
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            load_from(&path).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
     #[test]
     fn all_released_schema_versions_round_trip_without_reordering_user_entries() {
         let dir = tempfile::tempdir().unwrap();

@@ -4,22 +4,25 @@ use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr;
-use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::Authentication::Identity::{GetUserNameExW, NameSamCompatible};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetExitCodeProcess, INFINITE, WaitForSingleObject,
 };
-use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows_sys::Win32::UI::Shell::{
+    PathIsNetworkPathW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY};
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE: &str = "ShutStart";
+pub(crate) const VALUE: &str = "ShutStart";
 const TASK: &str = r"\ShutStart\ShutStart Logon";
 type Result<T> = std::result::Result<T, String>;
 
@@ -39,11 +42,10 @@ fn quoted_exe() -> io::Result<String> {
     Ok(format!("\x22{}\x22", std::env::current_exe()?.display()))
 }
 
-fn set_run(enabled: bool) -> Result<()> {
+fn set_run_command(command: Option<&str>) -> Result<()> {
     let root = RegKey::predef(HKEY_CURRENT_USER);
     let flags = KEY_SET_VALUE | KEY_WOW64_64KEY;
-    let result = if enabled {
-        let command = quoted_exe().map_err(|e| e.to_string())?;
+    let result = if let Some(command) = command {
         root.create_subkey_with_flags(RUN, flags)
             .and_then(|(key, _)| key.set_value(VALUE, &command))
     } else {
@@ -51,25 +53,71 @@ fn set_run(enabled: bool) -> Result<()> {
             .and_then(|key| key.delete_value(VALUE))
     };
     match result {
-        Err(e) if !enabled && e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if command.is_none() && e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other.map_err(|e| format!("更新普通自启失败：{e}")),
     }
 }
 
-/// A development build must not take over the installed executable's Run entry.
-pub fn sync_if_moved() -> Result<()> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    if cfg!(debug_assertions)
-        || exe
-            .parent()
-            .is_some_and(|dir| dir.ends_with("target/release"))
+fn should_repair_run(exe: &Path, registered: &str, cargo_out_dir: &Path) -> bool {
+    let command = registered.trim();
+    let stored = command
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(command);
+    let previous = Path::new(stored);
+    // Own Run entries contain one absolute executable path. Preserve custom
+    // commands, and never replace a working registration when a copy is run.
+    if stored.contains('"')
+        || !previous.is_absolute()
+        || !previous
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+        || previous.as_os_str().eq_ignore_ascii_case(exe.as_os_str())
     {
+        return false;
+    }
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    // Cargo's OUT_DIR is <profile>/build/<package-hash>/out regardless of
+    // the target triple, profile name, or CARGO_TARGET_DIR.
+    if cargo_out_dir.ancestors().nth(3).is_some_and(|profile| {
+        dir.ancestors()
+            .any(|p| p.as_os_str().eq_ignore_ascii_case(profile.as_os_str()))
+    }) {
+        return false;
+    }
+    // A disconnected share or mapped drive is not evidence that an executable
+    // was moved. Avoid blocking logon on filesystem probes to either share.
+    if [exe, previous]
+        .iter()
+        .any(|p| unsafe { PathIsNetworkPathW(wide(p.as_os_str()).as_ptr()) != 0 })
+    {
+        return false;
+    }
+    // Recognize a Cargo tree that was moved after compiling as well.
+    let profile = if dir
+        .file_name()
+        .is_some_and(|n| n == "deps" || n == "examples")
+    {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    !profile.join(".cargo-lock").is_file() && matches!(previous.try_exists(), Ok(false))
+}
+
+pub fn sync_if_moved() -> Result<()> {
+    if cfg!(debug_assertions) {
         return Ok(());
     }
-    let registered = run_value().map_err(|e| e.to_string())?;
-    let expected = quoted_exe().map_err(|e| e.to_string())?;
-    if registered.is_some_and(|v| !v.is_empty() && !v.trim().eq_ignore_ascii_case(&expected)) {
-        set_run(true)?;
+    let Some(registered) = run_value().map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if should_repair_run(&exe, &registered, Path::new(env!("OUT_DIR"))) {
+        // Repairing a path must preserve a soft disable from Task Manager.
+        set_run_command(Some(&quoted_exe().map_err(|e| e.to_string())?))?;
     }
     Ok(())
 }
@@ -89,12 +137,29 @@ fn scheduler() -> Result<PathBuf> {
 }
 
 fn task_exists() -> Result<bool> {
-    let out = Command::new(scheduler()?)
+    let mut query = Command::new(scheduler()?)
         .args(["/query", "/tn", TASK, "/hresult"])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| e.to_string())?;
-    task_query_result(out.status.code())
+    // A stalled scheduler RPC should not keep a settings operation waiting
+    // indefinitely. Only this read-only query may be terminated on timeout.
+    match unsafe { WaitForSingleObject(query.as_raw_handle(), 3_000) } {
+        WAIT_OBJECT_0 => task_query_result(query.wait().map_err(|e| e.to_string())?.code()),
+        wait => {
+            let error = if wait == WAIT_TIMEOUT {
+                "查询管理员自启任务超时".to_string()
+            } else {
+                io::Error::last_os_error().to_string()
+            };
+            if query.kill().is_ok() {
+                let _ = query.wait();
+            }
+            Err(error)
+        }
+    }
 }
 
 fn task_query_result(exit_code: Option<i32>) -> Result<bool> {
@@ -109,12 +174,19 @@ fn task_query_result(exit_code: Option<i32>) -> Result<bool> {
 
 pub fn state() -> Result<(bool, bool)> {
     let task = task_exists()?;
-    Ok((
-        task || run_value()
-            .map_err(|e| e.to_string())?
-            .is_some_and(|s| !s.is_empty()),
-        task,
-    ))
+    if task {
+        return Ok((true, true));
+    }
+    let command = run_value().map_err(|e| e.to_string())?;
+    let enabled = command.as_deref().is_some_and(|s| !s.is_empty())
+        && crate::inventory::user_run_approved(VALUE).map_err(|e| e.to_string())?;
+    Ok((enabled, false))
+}
+
+pub(crate) fn run_soft_disabled() -> Result<bool> {
+    let command = run_value().map_err(|e| e.to_string())?;
+    Ok(command.as_deref().is_some_and(|s| !s.is_empty())
+        && !crate::inventory::user_run_approved(VALUE).map_err(|e| e.to_string())?)
 }
 
 fn user_name() -> Result<String> {
@@ -235,11 +307,56 @@ fn set_task(enabled: bool) -> Result<()> {
 /// On a partial transition callers show the error and re-read state() for the UI.
 pub fn apply(enabled: bool, admin: bool) -> Result<(bool, bool)> {
     let old_task = task_exists()?;
-    let had_run = run_value()
-        .map_err(|e| e.to_string())?
-        .is_some_and(|v| !v.is_empty());
-    change_mode(enabled, admin, old_task, had_run, set_task, set_run)?;
+    let previous = run_value().map_err(|e| e.to_string())?;
+    let approved = crate::inventory::user_run_approved(VALUE).map_err(|e| e.to_string())?;
+    let active_run = approved && previous.as_deref().is_some_and(|v| !v.is_empty());
+    let expected = quoted_exe().map_err(|e| e.to_string())?;
+    change_mode(enabled, admin, old_task, active_run, set_task, |change| {
+        update_run(
+            change,
+            previous.as_deref(),
+            approved,
+            &expected,
+            set_run_command,
+            |on| crate::inventory::set_user_run_approval(VALUE, on).map_err(|e| e.to_string()),
+        )
+    })?;
     state()
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum RunChange {
+    Enable,
+    Remove,
+    UndoEnable,
+}
+
+fn update_run(
+    change: RunChange,
+    previous: Option<&str>,
+    approved: bool,
+    expected: &str,
+    mut command: impl FnMut(Option<&str>) -> Result<()>,
+    mut approval: impl FnMut(bool) -> Result<()>,
+) -> Result<()> {
+    match change {
+        RunChange::Remove => command(None),
+        RunChange::Enable => {
+            command(Some(expected))?;
+            if let Err(error) = approval(true) {
+                command(previous)
+                    .map_err(|rollback| format!("{error}。恢复普通自启命令失败：{rollback}"))?;
+                return Err(error);
+            }
+            Ok(())
+        }
+        RunChange::UndoEnable => {
+            // Keep the original command and Task Manager switch if removal
+            // of the elevated task failed after enabling normal logon.
+            approval(approved)?;
+            command(previous)
+        }
+    }
 }
 
 fn change_mode(
@@ -247,20 +364,40 @@ fn change_mode(
     admin: bool,
     old_task: bool,
     had_run: bool,
-    change_task: impl FnOnce(bool) -> Result<()>,
-    mut change_run: impl FnMut(bool) -> Result<()>,
+    mut change_task: impl FnMut(bool) -> Result<()>,
+    mut change_run: impl FnMut(RunChange) -> Result<()>,
 ) -> Result<()> {
     if enabled && admin {
         if !old_task && let Err(reason) = change_task(true) {
-            change_run(true)?;
+            if !had_run {
+                change_run(RunChange::Enable)
+                    .map_err(|fallback| format!("{reason}。普通自启也未能启用：{fallback}"))?;
+            }
             return Err(format!("已改用普通权限自启。{reason}"));
         }
-        change_run(false)?;
+        if had_run && let Err(error) = change_run(RunChange::Remove) {
+            // The old Run value is still active. Roll back only a task created
+            // by this transition, never a task that pre-dated this request.
+            if !old_task && let Err(rollback) = change_task(false) {
+                return Err(format!(
+                    "{error}。撤销新建任务失败：{rollback}。两种自启可能同时生效。"
+                ));
+            }
+            return Err(error);
+        }
     } else {
-        change_run(enabled)?;
+        if enabled || had_run {
+            change_run(if enabled {
+                RunChange::Enable
+            } else {
+                RunChange::Remove
+            })?;
+        }
         if old_task && let Err(reason) = change_task(false) {
             if enabled && !had_run {
-                change_run(false)?;
+                change_run(RunChange::UndoEnable).map_err(|rollback| {
+                    format!("{reason}。撤销新建普通自启失败：{rollback}。两种自启可能同时生效。")
+                })?;
             }
             return Err(format!("管理员自启任务仍有效。{reason}"));
         }
@@ -271,6 +408,51 @@ fn change_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cargo_outputs_and_live_registrations_are_never_implicitly_rebound() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original").join("ShutStart.exe");
+        let stored = format!(r#""{}""#, original.display());
+        let standalone = temp.path().join("moved").join("ShutStart.exe");
+        for dir in [
+            "target/release",
+            "target/x86_64-pc-windows-msvc/release",
+            "custom cargo directory/release",
+            "custom/x86_64-pc-windows-gnu/tested",
+        ] {
+            let profile = temp.path().join(dir);
+            let out = profile.join("build/shutstart-hash/out");
+            for binary in ["ShutStart.exe", "deps/ShutStart-hash.exe"] {
+                assert!(!should_repair_run(&profile.join(binary), &stored, &out));
+            }
+            assert!(
+                should_repair_run(&standalone, &stored, &out),
+                "registered executable was moved"
+            );
+            assert!(!should_repair_run(&standalone, "", &out));
+            assert!(!should_repair_run(
+                &standalone,
+                &format!("{stored} --settings"),
+                &out
+            ));
+        }
+        let other_build = temp.path().join("builder/profile/build/package/out");
+        let moved_cargo = temp.path().join("moved build/profile");
+        std::fs::create_dir_all(&moved_cargo).unwrap();
+        std::fs::write(moved_cargo.join(".cargo-lock"), []).unwrap();
+        assert!(!should_repair_run(
+            &moved_cargo.join("ShutStart.exe"),
+            &stored,
+            &other_build
+        ));
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        std::fs::write(&original, []).unwrap();
+        assert!(
+            !should_repair_run(&standalone, &stored, &other_build),
+            "original installation still exists"
+        );
+    }
+
     #[test]
     fn task_targets_calling_user_and_runs_on_battery() {
         let xml = task_xml(Path::new(r"C:\Apps & Tests\ShutStart.exe"), r"PC\用户");
@@ -318,7 +500,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(registry_changes, [false]);
+        assert!(registry_changes.is_empty());
     }
 
     #[test]
@@ -337,7 +519,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(message.contains("普通权限"));
-        assert_eq!(registry_changes, [true]);
+        assert_eq!(registry_changes, [RunChange::Enable]);
         registry_changes.clear();
         let message = change_mode(
             true,
@@ -352,6 +534,94 @@ mod tests {
         )
         .unwrap_err();
         assert!(message.contains("仍有效"));
-        assert_eq!(registry_changes, [true, false]);
+        assert_eq!(registry_changes, [RunChange::Enable, RunChange::UndoEnable]);
+    }
+
+    #[test]
+    fn registry_cleanup_failure_rolls_back_only_a_new_task() {
+        for existing_task in [false, true] {
+            let mut changes = Vec::new();
+            let message = change_mode(
+                true,
+                true,
+                existing_task,
+                true,
+                |on| {
+                    changes.push(on);
+                    Ok(())
+                },
+                |on| {
+                    assert_eq!(on, RunChange::Remove);
+                    Err("Run 值拒绝访问".into())
+                },
+            )
+            .unwrap_err();
+            assert!(message.contains("拒绝访问"));
+            assert_eq!(
+                changes,
+                if existing_task {
+                    vec![]
+                } else {
+                    vec![true, false]
+                }
+            );
+        }
+        let message = change_mode(
+            true,
+            true,
+            false,
+            true,
+            |_| Err("取消".into()),
+            |_| panic!("the existing normal registration remains active"),
+        )
+        .unwrap_err();
+        assert!(message.contains("取消"));
+    }
+
+    #[test]
+    fn explicit_normal_startup_reenables_task_manager_switch_and_can_restore_it() {
+        let mut command = Some("original".to_string());
+        let mut approved = false;
+        for (change, expected_cmd, expected_approval) in [
+            (RunChange::Enable, "current", true),
+            (RunChange::UndoEnable, "original", false),
+        ] {
+            update_run(
+                change,
+                Some("original"),
+                false,
+                "current",
+                |value| {
+                    command = value.map(str::to_owned);
+                    Ok(())
+                },
+                |value| {
+                    approved = value;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(command.as_deref(), Some(expected_cmd));
+            assert_eq!(approved, expected_approval);
+        }
+    }
+
+    #[test]
+    fn refusal_to_update_approval_restores_the_prior_run_command() {
+        let mut commands = Vec::new();
+        let error = update_run(
+            RunChange::Enable,
+            None,
+            false,
+            "current",
+            |value| {
+                commands.push(value.map(str::to_owned));
+                Ok(())
+            },
+            |_| Err("注册表拒绝访问".into()),
+        )
+        .unwrap_err();
+        assert_eq!(commands, [Some("current".to_owned()), None]);
+        assert!(error.contains("拒绝访问"));
     }
 }

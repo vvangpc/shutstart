@@ -1,17 +1,23 @@
 //! Windows Task Manager compatible switches for Run values and startup folders.
+use std::ffi::OsString;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
-use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_CommonStartup, FOLDERID_Startup, IsUserAnAdmin, KF_FLAG_DONT_VERIFY,
+    SHGetKnownFolderPath,
+};
 use winreg::enums::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
+    REG_EXPAND_SZ, REG_SZ,
 };
 use winreg::types::FromRegValue;
 use winreg::{RegKey, RegValue};
 
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
-const FOLDER: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
 const CURRENT: &str = r"Software\Microsoft\Windows\CurrentVersion";
 const WOW: &str = r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion";
 const EXTENSIONS: &[&str] = &[".exe", ".bat", ".cmd", ".lnk"];
@@ -94,6 +100,14 @@ pub struct Entry {
     value: String,
 }
 
+impl Entry {
+    pub(crate) fn is_shutstart_run(&self) -> bool {
+        !self.origin.machine
+            && self.origin.run == Some((CURRENT, "Run"))
+            && self.value.eq_ignore_ascii_case(crate::startup::VALUE)
+    }
+}
+
 fn expand(path: &str) -> String {
     if !path.contains('%') {
         return path.to_owned();
@@ -117,14 +131,6 @@ fn target(command: &str) -> String {
         return expand(quoted.0);
     }
     let first = cmd.split_whitespace().next().unwrap_or("");
-    let path = expand(first);
-    if EXTENSIONS
-        .iter()
-        .any(|e| path.to_ascii_lowercase().ends_with(e))
-        || Path::new(&path).is_file()
-    {
-        return path;
-    }
     // Some Run entries have unquoted spaces in the executable path. Only accept an
     // extension at an argument boundary (a directory may also contain ".exe").
     let lower = cmd.to_ascii_lowercase();
@@ -133,7 +139,14 @@ fn target(command: &str) -> String {
         .flat_map(|ext| lower.match_indices(ext).map(|(start, _)| start + ext.len()))
         .filter(|&end| lower[end..].chars().next().is_none_or(char::is_whitespace))
         .min();
-    expand(end.map_or(cmd, |i| &cmd[..i]))
+    // A bare launcher such as "rundll32" can be followed by an argument
+    // ending in .exe. Only join unquoted words for an absolute program path.
+    let program = if Path::new(&expand(first)).is_absolute() || first.contains(['\\', '/']) {
+        end.map_or(first, |i| &cmd[..i])
+    } else {
+        first
+    };
+    expand(program)
 }
 
 fn service_like(name: &str, target: &str) -> bool {
@@ -179,6 +192,27 @@ fn is_enabled(blob: &[u8]) -> bool {
     blob.first().is_none_or(|b| b & 1 == 0)
 }
 
+fn read_approval(key: Option<&RegKey>, name: &str) -> io::Result<bool> {
+    match key.map(|key| key.get_raw_value(name)) {
+        Some(Ok(raw)) if raw.vtype == REG_BINARY => Ok(is_enabled(&raw.bytes)),
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(true),
+    }
+}
+
+pub(crate) fn user_run_approved(name: &str) -> io::Result<bool> {
+    let hive = RegKey::predef(HKEY_CURRENT_USER);
+    let key = optional_key(&hive, &format!(r"{APPROVED}\Run"))?;
+    read_approval(key.as_ref(), name)
+}
+
+pub(crate) fn set_user_run_approval(name: &str, on: bool) -> io::Result<()> {
+    if user_run_approved(name)? != on {
+        write_approval(&RegKey::predef(HKEY_CURRENT_USER), "Run", name, on)?;
+    }
+    Ok(())
+}
+
 fn entry(
     src: Source,
     name: String,
@@ -188,11 +222,7 @@ fn entry(
     elevated: bool,
     approved: Option<&RegKey>,
 ) -> io::Result<Entry> {
-    let enabled = match approved.map(|key| key.get_raw_value(&value)) {
-        Some(Ok(raw)) if raw.vtype == REG_BINARY => is_enabled(&raw.bytes),
-        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => true,
-    };
+    let enabled = read_approval(approved, &value)?;
     let reason = src.reason(elevated);
     Ok(Entry {
         service: service_like(&name, &location),
@@ -216,6 +246,44 @@ fn optional_key(hive: &RegKey, path: &str) -> io::Result<Option<RegKey>> {
     }
 }
 
+fn startup_folder(machine: bool) -> io::Result<PathBuf> {
+    let id = if machine {
+        FOLDERID_CommonStartup
+    } else {
+        FOLDERID_Startup
+    };
+    let mut raw = std::ptr::null_mut();
+    // The shell resolves redirected startup folders. DONT_VERIFY avoids an
+    // extra network lookup before the caller enumerates the directory.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &id,
+            KF_FLAG_DONT_VERIFY as u32,
+            std::ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    let path = if hr >= 0 && !raw.is_null() {
+        let mut len = 0;
+        unsafe {
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            Ok(PathBuf::from(OsString::from_wide(
+                std::slice::from_raw_parts(raw, len),
+            )))
+        }
+    } else if (hr as u32) >> 16 == 0x8007 {
+        Err(io::Error::from_raw_os_error(hr & 0xffff))
+    } else {
+        Err(io::Error::other(format!(
+            "无法定位启动文件夹（0x{hr:08X}）"
+        )))
+    };
+    unsafe { CoTaskMemFree(raw.cast()) };
+    path
+}
+
 fn collect(src: Source, elevated: bool, out: &mut Vec<Entry>) -> io::Result<()> {
     let hive = src.hive();
     let approved = match src.approved {
@@ -228,7 +296,7 @@ fn collect(src: Source, elevated: bool, out: &mut Vec<Entry>) -> io::Result<()> 
         };
         for pair in key.enum_values() {
             let (name, raw) = pair?;
-            if name.is_empty() {
+            if name.is_empty() || !matches!(raw.vtype, REG_SZ | REG_EXPAND_SZ) {
                 continue;
             }
             let Ok(command) = String::from_reg_value(&raw) else {
@@ -246,14 +314,7 @@ fn collect(src: Source, elevated: bool, out: &mut Vec<Entry>) -> io::Result<()> 
             )?);
         }
     } else {
-        let base = if src.machine {
-            std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())
-        } else if let Some(path) = std::env::var_os("APPDATA") {
-            path
-        } else {
-            return Ok(());
-        };
-        let files = match std::fs::read_dir(PathBuf::from(base).join(FOLDER)) {
+        let files = match startup_folder(src.machine).and_then(std::fs::read_dir) {
             Ok(files) => files,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
@@ -312,21 +373,21 @@ pub fn set_enabled(entry: &Entry, on: bool) -> Result<(), String> {
         return Err(reason.into());
     }
     let subkey = src.approved.ok_or_else(|| "此条目只读".to_owned())?;
-    let (key, _) = src
-        .hive()
-        .create_subkey_with_flags(
-            format!(r"{APPROVED}\{subkey}"),
-            KEY_SET_VALUE | KEY_WOW64_64KEY,
-        )
-        .map_err(|e| e.to_string())?;
+    write_approval(&src.hive(), subkey, &entry.value, on).map_err(|e| e.to_string())
+}
+
+fn write_approval(hive: &RegKey, subkey: &str, name: &str, on: bool) -> io::Result<()> {
+    let (key, _) = hive.create_subkey_with_flags(
+        format!(r"{APPROVED}\{subkey}"),
+        KEY_SET_VALUE | KEY_WOW64_64KEY,
+    )?;
     key.set_raw_value(
-        &entry.value,
+        name,
         &RegValue {
             vtype: REG_BINARY,
             bytes: payload(on, SystemTime::now()).to_vec(),
         },
     )
-    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -357,6 +418,15 @@ mod tests {
             r"C:\工具 甲\程序.exe"
         );
         assert_eq!(target(r"C:\工具 甲\app.exe /s"), r"C:\工具 甲\app.exe");
+        assert_eq!(
+            target(r"\\unreachable\share name\app.exe /s"),
+            r"\\unreachable\share name\app.exe"
+        );
+        assert_eq!(
+            target(r"rundll32 shell32.dll,Something C:\Apps\another.exe"),
+            "rundll32"
+        );
+        assert_eq!(target(r"bin\My App.exe /s"), r"bin\My App.exe");
         assert!(service_like("x", r"C:\Windows\System32\foo.exe"));
         assert!(service_like("x", r"C:\Apps\MyUpdater.exe"));
         assert!(!service_like("x", r"C:\Apps\MyHelper-UI.exe"));
@@ -381,5 +451,21 @@ mod tests {
         )
         .unwrap();
         assert!(set_enabled(&once, false).unwrap_err().contains("RunOnce"));
+        let own_run = |source, name: &str| {
+            entry(
+                source,
+                name.into(),
+                "x.exe".into(),
+                "x.exe".into(),
+                name.into(),
+                true,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(own_run(SOURCES[0], "shutSTART").is_shutstart_run());
+        assert!(!own_run(SOURCES[2], "ShutStart").is_shutstart_run());
+        assert!(!own_run(SOURCES[1], "ShutStart").is_shutstart_run());
+        assert!(!own_run(SOURCES[0], "App").is_shutstart_run());
     }
 }

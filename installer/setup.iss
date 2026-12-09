@@ -61,8 +61,8 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--settings"; \
   Description: "立即配置 {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; Best-effort: close any running ShutStart instance before removing files.
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillShutStart"
+; Keep the old ID so an upgrade supersedes the earlier image-name-wide taskkill.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "{code:CloseInstalledAppParams}"; WorkingDir: "{app}"; Flags: runhidden 64bit; RunOnceId: "KillShutStart"
 ; Best-effort: remove the scheduled logon task. Deleting a /rl highest task needs
 ; admin; if the uninstaller runs as a normal user this will silently fail and the
 ; user must remove it via Task Scheduler. The README documents that.
@@ -71,6 +71,24 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/delete /tn ""\ShutStart\ShutStart 
 [Code]
 var
   OldRuntime: String;
+
+function CloseInstalledAppParams(Param: String): String;
+begin
+  { WorkingDir supplies the install directory as data, including paths with
+    spaces or shell metacharacters. Pin the process identity before checking its image. }
+  Result := '-NoProfile -NoLogo -NonInteractive -Command "' +
+    '$target = [IO.Path]::Combine([Environment]::CurrentDirectory, ''{#MyAppExeName}''); ' +
+    '$session = [Diagnostics.Process]::GetCurrentProcess().SessionId; ' +
+    'foreach ($p in [Diagnostics.Process]::GetProcessesByName(''{#MyAppName}'')) { ' +
+      'try { ' +
+        'if ($p.SessionId -ne $session) { continue }; ' +
+        '$null = $p.Handle; ' +
+        'if (![string]::Equals($p.MainModule.FileName, $target, [StringComparison]::OrdinalIgnoreCase)) { continue }; ' +
+        'if ($p.CloseMainWindow() -and $p.WaitForExit(3000)) { continue }; ' +
+        'if (!$p.HasExited) { $p.Kill(); $null = $p.WaitForExit(3000) } ' +
+      '} catch { [Console]::Error.WriteLine($_.Exception.Message) } finally { $p.Dispose() } ' +
+    '}"';
+end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
