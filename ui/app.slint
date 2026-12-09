@@ -1,0 +1,124 @@
+import { Button, CheckBox, ScrollView } from "std-widgets.slint";
+export { SettingsWindow, SettingsItemRow, StartupRow, ProcessRow } from "settings.slint";
+
+export struct AppRow { name: string, detail: string, note: string, active: bool, chosen: bool, admin: bool, problem: bool }
+
+component Column inherits Rectangle {
+    in property <bool> launch;
+    in property <bool> finished;
+    in property <bool> interactive;
+    in property <[AppRow]> rows;
+    in property <string> subtitle;
+    callback select(int, bool);
+    callback privilege(int, bool);
+    callback refresh();
+    background: white;
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout {
+            height: 36px; spacing: 12px;
+            Text { text: root.launch ? "启动" : "关闭"; font-size: 20px; font-weight: 700;
+                color: root.launch ? #0a7d5e : #be3926; vertical-alignment: center; }
+            Text { text: root.subtitle; color: #566170; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+            if !root.launch && !root.finished: Button { text: "刷新"; enabled: root.interactive; clicked => { root.refresh(); } }
+        }
+        Rectangle { height: 1px; background: #e6e9ee; }
+        if root.rows.length == 0: Text {
+            text: root.finished ? "本次没有选择项目" : "尚无项目，可在设置中添加";
+            color: #697483; font-size: 13px; vertical-alignment: center; horizontal-alignment: center; }
+        ScrollView {
+            VerticalLayout {
+                alignment: start; spacing: 2px;
+                for row[i] in root.rows: Rectangle {
+                    min-height: 66px; background: Math.mod(i, 2) == 0 ? #f8f9fa : white;
+                    HorizontalLayout {
+                        padding: 8px; spacing: 8px;
+                        if !root.finished: CheckBox {
+                            enabled: root.interactive && row.active;
+                            checked: row.active && row.chosen;
+                            accessible-label: row.name;
+                            toggled => { root.select(i,self.checked); }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            VerticalLayout {
+                                alignment: center; spacing: 3px;
+                                Text { text: row.name; color: row.active ? #17202b : #687381; font-weight: 600;
+                                    overflow: elide; }
+                                Text { text: row.detail; color: row.problem ? #91500d : #566170; font-size: 12px; overflow: elide; }
+                            }
+                            TouchArea {
+                                enabled: root.interactive && row.active && !root.finished;
+                                clicked => { root.select(i, !row.chosen); }
+                            }
+                        }
+                        if row.note != "": Text { text: row.note; color: #905316; font-size: 12px; vertical-alignment: center; }
+                        if root.launch && !root.finished: CheckBox { text: "管理员"; enabled: root.interactive && row.active;
+                            checked: row.admin; toggled => { root.privilege(i,self.checked); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "ShutStart";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 880px; preferred-height: 540px; min-width: 720px; min-height: 440px;
+    default-font-family: "Microsoft YaHei UI"; default-font-size: 14px; background: white;
+    in property <[AppRow]> close-rows;
+    in property <[AppRow]> start-rows;
+    in property <string> close-sub;
+    in property <string> start-sub;
+    in property <string> status;
+    in property <string> notice;
+    in property <string> access;
+    in property <string> action;
+    in property <string> outcome;
+    in property <float> fraction;
+    in property <bool> interactive;
+    in property <bool> finished;
+    in property <bool> can-run;
+    callback select-close(int,bool);
+    callback select-start(int,bool);
+    callback toggle-admin(int,bool);
+    callback settings();
+    callback refresh();
+    callback execute();
+    callback cancel();
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && (root.interactive || root.finished)) {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            if root.finished: Text { height: 48px; text: root.outcome; color: #17202b; font-size: 20px;
+                font-weight: 700; vertical-alignment: center; horizontal-alignment: center; }
+            HorizontalLayout {
+                Column { rows: root.close-rows; subtitle: root.close-sub; finished: root.finished;
+                    interactive: root.interactive; horizontal-stretch: 1;
+                    select(i,on) => { root.select-close(i,on); } refresh => { root.refresh(); } }
+                Rectangle { width: 1px; background: #e6e9ee; }
+                Column { launch: true; rows: root.start-rows; subtitle: root.start-sub; finished: root.finished;
+                    interactive: root.interactive; horizontal-stretch: 1;
+                    select(i,on) => { root.select-start(i,on); } privilege(i,on) => { root.toggle-admin(i,on); } }
+            }
+            if root.notice != "": Text { text: root.notice; color: #80510a; height: 26px; font-size: 12px; horizontal-alignment: center; }
+            Rectangle { height: 3px; background: #e9edf0;
+                Rectangle { x: 0; width: parent.width * root.fraction; background: #0a7d5e; } }
+            HorizontalLayout {
+                padding: 12px; spacing: 10px;
+                Button { text: "设置"; enabled: root.interactive || root.finished; clicked => { root.settings(); } }
+                Text { text: root.access; vertical-alignment: center; color: #566170; font-size: 12px; horizontal-stretch: 1; }
+                Text { text: root.status; vertical-alignment: center; color: #566170; }
+                Button { enabled: root.interactive || root.finished; text: root.finished ? "退出" : "取消"; clicked => { root.cancel(); } }
+                if !root.finished: Button { primary: true; text: root.action; enabled: root.can-run && root.interactive; clicked => { root.execute(); } }
+            }
+        }
+    }
+}

@@ -1,0 +1,318 @@
+import { Button, CheckBox, LineEdit, SpinBox, ListView, ComboBox, ScrollView } from "std-widgets.slint";
+
+export struct SettingsItemRow { name: string, detail: string }
+export struct ProcessRow { name: string, detail: string, selected: bool }
+export struct StartupRow {
+    index: int, name: string, detail: string, source: string,
+    editable: bool, on: bool, reason: string,
+}
+
+component Label inherits Text {
+    color: #17202b;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Caption inherits Label {
+    color: #566170;
+    font-size: 12px;
+}
+
+component Divider inherits Rectangle { height: 1px; background: #e6e9ee; }
+
+component SelectRow inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback activate();
+    min-height: root.detail == "" ? 34px : 49px;
+    border-radius: 4px;
+    background: root.selected ? #e9ecf0 : hit.has-hover ? #f3f5f7 : transparent;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: #566170;
+    accessible-role: button;
+    accessible-label: root.name + " " + root.detail;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.activate(); } }
+    forward-focus: focus;
+    VerticalLayout {
+        padding-left: 10px; padding-right: 8px; alignment: center;
+        Label { text: root.name; font-weight: root.selected ? 600 : 400; }
+        if root.detail != "": Caption { text: root.detail; }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.activate(); return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea { enabled: root.enabled; clicked => { focus.focus(); root.activate(); } }
+}
+
+export component SettingsWindow inherits Window {
+    title: "ShutStart 设置";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 880px; preferred-height: 640px;
+    min-width: 770px; min-height: 525px;
+    background: #ffffff;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 14px;
+
+    in-out property <int> page;
+    in property <bool> first-run;
+    in property <string> version-text;
+    in-out property <bool> auto-on;
+    in-out property <bool> admin-on;
+    in-out property <bool> timer-on;
+    in-out property <int> seconds;
+    in-out property <int> action-index;
+    in-out property <string> message;
+
+    in property <[SettingsItemRow]> items;
+    in property <int> selection: -1;
+    in-out property <string> item-name;
+    in-out property <string> path;
+    in-out property <string> arguments;
+    in-out property <string> directory;
+    in-out property <bool> checked;
+    in-out property <bool> admin;
+    in property <bool> path-missing;
+    in property <[string]> names;
+    in-out property <string> pending-name;
+    in-out property <bool> picking;
+    in property <[ProcessRow]> processes;
+    in-out property <string> process-search;
+    in-out property <bool> show-system: true;
+    in property <int> picked-count;
+    in-out property <string> startup-search;
+    in-out property <bool> show-services;
+    in property <[StartupRow]> startups;
+    in-out property <int> active-startup: -1;
+    in property <int> close-count;
+    in property <int> start-count;
+
+    callback navigate(int);
+    callback select-item(int);
+    callback add-item();
+    callback move-item(int);
+    callback delete-item();
+    callback edit();
+    callback add-name();
+    callback remove-name(int);
+    callback browse();
+    callback pick();
+    callback filter-processes();
+    callback toggle-process(string, bool);
+    callback end-pick(bool);
+    callback filter-startups();
+    callback service-filter();
+    callback toggle-startup(int, bool);
+    callback startup-action(int, bool);
+    callback refresh-startups();
+    callback open-folder();
+    callback save();
+    callback cancel();
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.picking) { root.end-pick(false); } else { root.cancel(); }
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            if root.first-run: Rectangle {
+                height: 40px; background: #e3f4ee;
+                Label { x: 18px; text: "先添加要关闭和要启动的软件，保存后下次登录即可使用。"; color: #075b44; }
+            }
+            HorizontalLayout {
+                Rectangle {
+                    width: 138px; background: #f5f6f8;
+                    VerticalLayout {
+                        padding: 8px; spacing: 3px;
+                        for name[index] in ["常规", "关闭项", "启动项", "本机启动项"]: SelectRow {
+                            name: name + (index == 1 ? "  " + root.close-count : index == 2 ? "  " + root.start-count : "");
+                            selected: index == root.page;
+                            enabled: !root.picking;
+                            activate => { root.navigate(index); }
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                        Caption { text: root.version-text; x: 8px; }
+                    }
+                }
+                Rectangle { width: 1px; background: #e6e9ee; }
+                VerticalLayout {
+                    padding: 16px; spacing: 10px;
+                    Label {
+                        text: root.picking ? "从运行中的进程选择" : ["常规", "关闭项", "启动项", "本机启动项"][root.page];
+                        font-size: 20px; font-weight: 600; height: 32px;
+                    }
+                    if root.page == 0: VerticalLayout {
+                        spacing: 12px;
+                        CheckBox { text: "登录 Windows 时启动 ShutStart"; checked <=> root.auto-on; toggled => { if (!self.checked) { root.admin-on = false; } } }
+                        CheckBox { text: "以管理员身份启动（任务计划程序）"; enabled: root.auto-on; checked <=> root.admin-on; }
+                        Divider {}
+                        CheckBox { text: "启用弹窗倒计时"; checked <=> root.timer-on; }
+                        if root.timer-on: HorizontalLayout {
+                            spacing: 10px; alignment: start;
+                            Label { text: "倒计时时长（秒）"; }
+                            SpinBox { minimum: 30; maximum: 600; value <=> root.seconds; }
+                        }
+                        if root.timer-on: HorizontalLayout {
+                            spacing: 10px; alignment: start;
+                            Label { text: "倒计时结束时"; }
+                            ComboBox { model: ["自动取消", "按当前勾选执行"]; current-index <=> root.action-index; }
+                        }
+                        Divider {}
+                        HorizontalLayout { alignment: start; Button { text: "打开配置和日志目录"; clicked => { root.open-folder(); } } }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                    if (root.page == 1 || root.page == 2) && !root.picking: VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 6px; alignment: start;
+                            Button { text: root.page == 1 ? "添加关闭项" : "添加启动项"; clicked => { root.add-item(); } }
+                            Button { text: "上移"; enabled: root.selection > 0; clicked => { root.move-item(-1); } }
+                            Button { text: "下移"; enabled: root.selection >= 0 && root.selection + 1 < root.items.length; clicked => { root.move-item(1); } }
+                            Button { text: "删除"; enabled: root.selection >= 0; clicked => { root.delete-item(); } }
+                        }
+                        Divider {}
+                        if root.items.length == 0: Label {
+                            text: root.page == 1 ? "还没有要关闭的软件" : "还没有要启动的软件";
+                            color: #566170; horizontal-alignment: center; vertical-stretch: 1;
+                        }
+                        if root.items.length > 0: HorizontalLayout {
+                            spacing: 12px;
+                            ListView {
+                                width: 160px;
+                                for row[i] in root.items: SelectRow {
+                                    name: row.name; detail: row.detail; selected: i == root.selection;
+                                    activate => { root.select-item(i); }
+                                }
+                            }
+                            Rectangle { width: 1px; background: #e6e9ee; }
+                            editor-scroll := ScrollView {
+                                viewport-width: self.visible-width;
+                                viewport-height: max(self.visible-height, form.preferred-height);
+                                HorizontalLayout {
+                                    width: editor-scroll.visible-width - 14px;
+                                    height: editor-scroll.viewport-height;
+                                    form := VerticalLayout {
+                                        padding: 2px; spacing: 6px;
+                                        Label { text: "显示名称"; }
+                                        LineEdit { text <=> root.item-name; edited => { root.edit(); } }
+                                        if root.page == 1: VerticalLayout {
+                                            spacing: 5px;
+                                            Label { text: "进程名称"; }
+                                            for name[i] in root.names: HorizontalLayout {
+                                                Label { text: name; horizontal-stretch: 1; }
+                                                Button { text: "移除"; clicked => { root.remove-name(i); } }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                LineEdit { placeholder-text: "输入进程名"; text <=> root.pending-name; accepted => { root.add-name(); } }
+                                                Button { text: "添加"; clicked => { root.add-name(); } }
+                                            }
+                                            Button { text: "从运行中的进程选择…"; clicked => { root.pick(); } }
+                                        }
+                                        if root.page == 2: VerticalLayout {
+                                            spacing: 5px;
+                                            Label { text: "程序路径"; }
+                                            HorizontalLayout {
+                                                spacing: 5px;
+                                                LineEdit { text <=> root.path; edited => { root.edit(); } }
+                                                Button { text: "浏览…"; clicked => { root.browse(); } }
+                                            }
+                                            Caption { text: root.path-missing ? "找不到这个文件，开机时将跳过此项" : "可选程序、快捷方式或脚本，支持环境变量"; color: root.path-missing ? #a63421 : #566170; wrap: word-wrap; }
+                                            Label { text: "启动参数"; }
+                                            LineEdit { text <=> root.arguments; placeholder-text: "可选，带空格的路径请使用双引号"; edited => { root.edit(); } }
+                                            Label { text: "工作目录"; }
+                                            LineEdit { text <=> root.directory; placeholder-text: "默认为程序所在目录"; edited => { root.edit(); } }
+                                            CheckBox { text: "默认以管理员身份启动"; checked <=> root.admin; toggled => { root.edit(); } }
+                                        }
+                                        CheckBox { text: "默认勾选"; checked <=> root.checked; toggled => { root.edit(); } }
+                                        Rectangle { vertical-stretch: 1; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.picking: VerticalLayout {
+                        spacing: 7px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit { placeholder-text: "搜索进程名"; text <=> root.process-search; edited => { root.filter-processes(); } }
+                            CheckBox { text: "显示系统进程"; checked <=> root.show-system; toggled => { root.filter-processes(); } }
+                        }
+                        if root.processes.length == 0: Caption { text: "没有匹配的进程"; }
+                        ListView {
+                            for row in root.processes: HorizontalLayout {
+                                height: 32px;
+                                CheckBox { text: row.name; checked: row.selected; toggled => { root.toggle-process(row.name, self.checked); } }
+                                Rectangle { horizontal-stretch: 1; }
+                                Caption { text: row.detail; }
+                            }
+                        }
+                    }
+                    if root.page == 3: VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit { placeholder-text: "搜索名称、命令或来源"; text <=> root.startup-search; edited => { root.filter-startups(); } }
+                            CheckBox { text: "显示服务类"; checked <=> root.show-services; toggled => { root.service-filter(); } }
+                            Button { text: "刷新"; clicked => { root.refresh-startups(); } }
+                        }
+                        if root.startups.length == 0: Caption { text: "没有匹配的启动项"; }
+                        ListView {
+                            for row in root.startups: VerticalLayout {
+                                HorizontalLayout {
+                                    height: 52px; spacing: 6px;
+                                    ContextMenuArea {
+                                        horizontal-stretch: 1;
+                                        Menu {
+                                            MenuItem { title: "打开文件所在位置"; activated => { root.startup-action(row.index, false); } }
+                                            MenuItem { title: "复制命令"; activated => { root.startup-action(row.index, true); } }
+                                        }
+                                        SelectRow { name: row.name; detail: row.detail; selected: root.active-startup == row.index; activate => { root.active-startup = row.index; } }
+                                    }
+                                    Caption { text: row.source; max-width: 155px; }
+                                    CheckBox {
+                                        accessible-label: "启用 " + row.name; checked: row.on; enabled: row.editable;
+                                        toggled => { root.toggle-startup(row.index, self.checked); }
+                                    }
+                                }
+                                if root.active-startup == row.index: HorizontalLayout {
+                                    spacing: 6px;
+                                    Caption { text: row.reason; horizontal-stretch: 1; }
+                                    Button { text: "打开文件所在位置"; clicked => { root.startup-action(row.index, false); } }
+                                    Button { text: "复制命令"; clicked => { root.startup-action(row.index, true); } }
+                                }
+                                Divider {}
+                            }
+                        }
+                    }
+                }
+            }
+            Divider {}
+            HorizontalLayout {
+                spacing: 8px; padding: 10px;
+                Label {
+                    text: root.message != "" ? root.message : root.page == 3 ? "启动项开关立即生效" : "";
+                    color: root.message != "" ? #9e3523 : #566170; wrap: word-wrap; horizontal-stretch: 1;
+                }
+                Button { text: "取消"; clicked => { if (root.picking) { root.end-pick(false); } else { root.cancel(); } } }
+                Button {
+                    primary: true; text: root.picking ? "使用这 " + root.picked-count + " 个" : "保存";
+                    enabled: !root.picking || root.picked-count > 0;
+                    clicked => { if (root.picking) { root.end-pick(true); } else { root.save(); } }
+                }
+            }
+        }
+    }
+}

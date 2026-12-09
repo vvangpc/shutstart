@@ -6,119 +6,78 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-
-      - name: Install runtime dependencies
-        run: pip install -r requirements.txt
+      - name: Set up Windows x64 Rust
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
 
       - name: Run tests
-        run: |
-          pip install -r requirements-dev.txt
-          python -m pytest -q
+        run: cargo test --locked --all-targets
 
-      - name: Install build dependencies
-        run: pip install -r requirements-build.txt
-
-      - name: Generate theme icons
-        run: python tools/make_icons.py
-
-      - name: Build with PyInstaller (--onedir)
-        run: pyinstaller --clean --noconfirm build.spec
-
-      - name: Verify PyInstaller output
+      - name: Build executable
+        # Specify the target so Cargo applies the static CRT flag to the app,
+        # independently of compiler plugins and build scripts on the host.
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         shell: pwsh
         run: |
-          if (-not (Test-Path 'dist\ShutStart\ShutStart.exe')) {
-            Write-Error 'PyInstaller did not produce dist\ShutStart\ShutStart.exe'
-            exit 1
+          cargo build --locked --release --target x86_64-pc-windows-msvc --bin ShutStart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force 'target/release' | Out-Null
+          Copy-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/ShutStart.exe' -Destination 'target/release/ShutStart.exe'
+
+      - name: Verify release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Get-Item -LiteralPath 'target/release/ShutStart.exe').VersionInfo.ProductVersion
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Executable version $version does not match tag $env:GITHUB_REF_NAME"
           }
-          Get-ChildItem dist\ShutStart | Select-Object -First 20
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
-      - name: Install Chinese Simplified language file for Inno Setup
-        shell: pwsh
-        run: |
-          # Newer Inno Setup releases bundle ChineseSimplified.isl; older ones
-          # need it fetched. Upstream moved it out of Languages/Unofficial/, so
-          # try the current location first and the old one as a fallback.
-          $urls = @(
-            "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl",
-            "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl"
-          )
-          $dirs = @(
-            "C:\Program Files (x86)\Inno Setup 6\Languages",
-            "C:\Program Files\Inno Setup 6\Languages"
-          ) | Where-Object { Test-Path $_ }
-          if (-not $dirs) {
-            Write-Error "No Inno Setup Languages folder found"
-            exit 1
-          }
-          foreach ($dir in $dirs) {
-            $dst = Join-Path $dir "ChineseSimplified.isl"
-            if (Test-Path $dst) {
-              Write-Host "Already bundled: $dst"
-              continue
-            }
-            $ok = $false
-            foreach ($url in $urls) {
-              try {
-                Invoke-WebRequest -Uri $url -OutFile $dst -UseBasicParsing
-                Write-Host "Installed $dst from $url"
-                $ok = $true
-                break
-              } catch {
-                Remove-Item $dst -ErrorAction SilentlyContinue
-                Write-Host "Not available: $url"
-              }
-            }
-            if (-not $ok) {
-              Write-Error "Could not obtain ChineseSimplified.isl"
-              exit 1
-            }
-          }
-
       - name: Compile installer
         shell: pwsh
         run: |
-          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-          if (-not (Test-Path $iscc)) {
-            $iscc = 'C:\Program Files\Inno Setup 6\ISCC.exe'
-          }
-          & $iscc installer\setup.iss
-          if (-not (Test-Path 'dist\ShutStart-Setup.exe')) {
-            Write-Error 'Inno Setup did not produce dist\ShutStart-Setup.exe'
-            exit 1
-          }
+          $locations = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $locations | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (!$iscc) { throw 'Inno Setup 6 compiler is missing' }
+          & $iscc 'installer/setup.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path -LiteralPath 'dist/ShutStart-Setup.exe')) { throw 'Installer was not produced' }
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: ShutStart-Setup
-          path: dist\ShutStart-Setup.exe
+          path: dist/ShutStart-Setup.exe
           if-no-files-found: error
 
       - name: Extract release notes from CHANGELOG
         if: startsWith(github.ref, 'refs/tags/v')
-        run: python tools/release_notes.py "${{ github.ref_name }}" release_notes.md
+        shell: pwsh
+        run: ./tools/release_notes.ps1 -Tag $env:GITHUB_REF_NAME -Destination release_notes.md
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist\ShutStart-Setup.exe
+          files: dist/ShutStart-Setup.exe
           body_path: release_notes.md
           generate_release_notes: true
