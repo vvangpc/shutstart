@@ -36,9 +36,6 @@ pub(crate) fn center_window(window: &slint::Window) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = launch::helper(&args) {
-        std::process::exit(code);
-    }
     if let Err(error) = run(&args) {
         config::log(&error);
         rfd::MessageDialog::new()

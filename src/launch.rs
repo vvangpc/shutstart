@@ -9,28 +9,35 @@ use std::os::windows::{
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::{
-    Foundation::{ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
-    Security::{
-        GetTokenInformation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
-        TokenElevation,
+use windows::Win32::{
+    System::{
+        Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, IDispatch, IServiceProvider},
+        Variant::VARIANT,
     },
+    UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, SID_STopLevelBrowser,
+        SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    },
+};
+use windows::core::{BSTR, HRESULT, Interface};
+use windows_sys::Win32::{
+    Foundation::{ERROR_CANCELLED, HWND},
+    Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::{
         Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         Environment::ExpandEnvironmentStringsW,
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessWithTokenW,
-            GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, OpenProcess, OpenProcessToken,
+            PROCESS_QUERY_LIMITED_INFORMATION,
         },
     },
     UI::{
         Shell::{
-            IsUserAnAdmin, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-            ShellExecuteExW,
+            IsUserAnAdmin, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHGFI_EXETYPE,
+            SHGetFileInfoW, ShellExecuteExW,
         },
         WindowsAndMessaging::{
-            GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+            GetForegroundWindow, GetWindowThreadProcessId, SW_HIDE, SW_SHOWNORMAL,
         },
     },
 };
@@ -128,56 +135,20 @@ fn launch_plain(path: &Path, args: &str, cwd: &Path) -> Result<(), String> {
     command.spawn().map(|_| ()).map_err(|err| err.to_string())
 }
 
-// Quote one helper argument according to Windows argv rules, including
-// backslashes before a quote and trailing backslashes before the closing quote.
-fn quote(s: &str) -> String {
-    let mut output = String::from("\"");
-    let mut slashes = 0;
-    for ch in s.chars() {
-        if ch == '\\' {
-            slashes += 1;
-        } else {
-            let count = if ch == '"' { 2 * slashes + 1 } else { slashes };
-            output.extend(std::iter::repeat_n('\\', count));
-            output.push(ch);
-            slashes = 0;
-        }
-    }
-    output.extend(std::iter::repeat_n('\\', 2 * slashes));
-    output.push('"');
-    output
-}
-
-fn desktop_launch(path: &Path, args: &str, cwd: &Path) -> Result<(), String> {
-    let helper = std::env::current_exe().map_err(|e| e.to_string())?;
-    let command = [
-        helper.to_string_lossy().into_owned(),
-        "--shell-launch".into(),
-        path.to_string_lossy().into_owned(),
-        format!("--shell-args={args}"),
-        format!("--shell-cwd={}", cwd.display()),
-    ]
-    .iter()
-    .map(|s| quote(s))
-    .collect::<Vec<_>>()
-    .join(" ");
-    let filename = wide(&helper)?;
-    let mut command = wide(command)?;
-    let working_dir = wide(cwd)?;
+fn ensure_ordinary_desktop(hwnd: HWND) -> Result<(), String> {
     unsafe {
-        let hwnd = GetShellWindow();
         let mut pid = 0;
         if hwnd.is_null() || GetWindowThreadProcessId(hwnd, &mut pid) == 0 {
-            return Err("找不到当前用户的桌面".into());
+            return Err("找不到当前用户的桌面窗口".into());
         }
-        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if raw.is_null() {
-            return Err(io::Error::last_os_error().to_string());
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return Err(format!("无法查询桌面进程：{}", io::Error::last_os_error()));
         }
-        let _shell_process = OwnedHandle::from_raw_handle(raw);
-        let mut token: HANDLE = null_mut();
-        if OpenProcessToken(raw, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token) == 0 {
-            return Err(io::Error::last_os_error().to_string());
+        let _process = OwnedHandle::from_raw_handle(process);
+        let mut token = null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return Err(format!("无法查询桌面令牌：{}", io::Error::last_os_error()));
         }
         let _token = OwnedHandle::from_raw_handle(token);
         let mut elevation: TOKEN_ELEVATION = zeroed();
@@ -190,58 +161,78 @@ fn desktop_launch(path: &Path, args: &str, cwd: &Path) -> Result<(), String> {
             &mut count,
         ) == 0
         {
-            return Err(io::Error::last_os_error().to_string());
+            return Err(format!("无法读取桌面权限：{}", io::Error::last_os_error()));
         }
         if elevation.TokenIsElevated != 0 {
-            return Err("桌面进程没有普通用户权限令牌".into());
-        }
-        use windows_sys::Win32::Security::{DuplicateTokenEx, SecurityImpersonation, TokenPrimary};
-        let mut primary = null_mut();
-        if DuplicateTokenEx(
-            token,
-            TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_DUPLICATE,
-            null(),
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut primary,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error().to_string());
-        }
-        let _primary = OwnedHandle::from_raw_handle(primary);
-        let mut si: STARTUPINFOW = zeroed();
-        si.cb = size_of::<STARTUPINFOW>() as u32;
-        let mut pi: PROCESS_INFORMATION = zeroed();
-        if CreateProcessWithTokenW(
-            primary,
-            0,
-            filename.as_ptr(),
-            command.as_mut_ptr(),
-            0,
-            null(),
-            working_dir.as_ptr(),
-            &si,
-            &mut pi,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error().to_string());
-        }
-        let _thread = OwnedHandle::from_raw_handle(pi.hThread);
-        let _process = OwnedHandle::from_raw_handle(pi.hProcess);
-        match WaitForSingleObject(pi.hProcess, 30_000) {
-            WAIT_OBJECT_0 => {}
-            WAIT_TIMEOUT => return Err("等待普通权限启动结果超时，程序可能仍会启动".into()),
-            _ => return Err(io::Error::last_os_error().to_string()),
-        }
-        let mut code = 1;
-        if GetExitCodeProcess(pi.hProcess, &mut code) == 0 {
-            return Err(io::Error::last_os_error().to_string());
-        }
-        if code != 0 {
-            return Err("普通权限启动失败".into());
+            return Err("当前桌面以管理员权限运行，无法按普通权限启动".into());
         }
     }
     Ok(())
+}
+
+// Bind to the interactive desktop's automation object, not a Shell.Application
+// created inside this (elevated) process. The HWND belongs to the same COM view.
+fn desktop_shell() -> Result<IShellDispatch2, String> {
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
+            .map_err(|e| format!("无法连接桌面资源管理器：{e}"))?;
+        let empty = VARIANT::default();
+        let mut hwnd = 0;
+        let desktop = windows
+            .FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)
+            .map_err(|e| format!("找不到当前用户的桌面：{e}"))?;
+        ensure_ordinary_desktop(hwnd as isize as HWND)?;
+
+        let dispatch = || -> windows::core::Result<IShellDispatch2> {
+            let services: IServiceProvider = desktop.cast()?;
+            let browser: IShellBrowser = services.QueryService(&SID_STopLevelBrowser)?;
+            let view = browser.QueryActiveShellView()?;
+            let background: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+            background
+                .cast::<IShellFolderViewDual>()?
+                .Application()?
+                .cast()
+        };
+        dispatch().map_err(|e| format!("无法取得桌面启动接口：{e}"))
+    }
+}
+
+fn desktop_launch(path: &Path, args: &str, cwd: &Path) -> Result<(), String> {
+    let target = wide(path)?;
+    let directory = wide(cwd)?;
+    let apartment = HRESULT(unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) });
+    apartment
+        .ok()
+        .map_err(|e| format!("无法初始化桌面启动接口：{e}"))?;
+    let result = desktop_shell().and_then(|desktop| unsafe {
+        // With SHGFI_EXETYPE a console PE has signature PE and a zero high word.
+        let console = direct(path)
+            && SHGetFileInfoW(target.as_ptr(), 0, null_mut(), 0, SHGFI_EXETYPE) == 0x4550;
+        let file = BSTR::from_wide(&target[..target.len() - 1]);
+        let arguments = VARIANT::from(args);
+        let cwd = VARIANT::from(BSTR::from_wide(&directory[..directory.len() - 1]));
+        let verb = VARIANT::from("open");
+        let show = VARIANT::from(if console { SW_HIDE } else { SW_SHOWNORMAL });
+        // The projected method converts S_FALSE into Ok(()). Preserve the HRESULT.
+        // COM borrows these [in] values by value; the Rust owners free them after the call.
+        let hr = (desktop.vtable().ShellExecute)(
+            desktop.as_raw(),
+            file.as_ptr().cast_mut().cast(),
+            std::ptr::read(&arguments),
+            std::ptr::read(&cwd),
+            std::ptr::read(&verb),
+            std::ptr::read(&show),
+        );
+        hr.ok()
+            .map_err(|e| format!("桌面无法打开 {}：{e}", path.display()))?;
+        if hr != HRESULT(0) {
+            return Err(format!("桌面未确认启动 {}（{hr}）", path.display()));
+        }
+        Ok(())
+    });
+    // All apartment-bound interfaces have been released by this point.
+    unsafe { CoUninitialize() };
+    result
 }
 
 pub fn start(path: &str, args: &str, cwd: &str, admin: bool) -> Result<String, String> {
@@ -275,95 +266,43 @@ pub fn start(path: &str, args: &str, cwd: &str, admin: bool) -> Result<String, S
     Ok("已启动".into())
 }
 
-pub fn helper(args: &[String]) -> Option<i32> {
-    helper_with(args, unsafe { IsUserAnAdmin() } != 0, launch_plain)
-}
-
-fn helper_with(
-    args: &[String],
-    elevated: bool,
-    launch: impl FnOnce(&Path, &str, &Path) -> Result<(), String>,
-) -> Option<i32> {
-    if args.first().is_none_or(|flag| flag != "--shell-launch") {
-        return None;
-    }
-    let Some(path) = args.get(1) else {
-        return Some(1);
-    };
-    if elevated || path.is_empty() || path.starts_with("--") || path.contains('\0') {
-        return Some(1);
-    }
-    let mut args_value = None;
-    let mut cwd = None;
-    let mut options = args[2..].iter().map(String::as_str);
-    while let Some(flag) = options.next() {
-        let (name, inline) = flag
-            .split_once('=')
-            .map_or((flag, None), |(k, v)| (k, Some(v)));
-        let dest = match name {
-            "--shell-args" => &mut args_value,
-            "--shell-cwd" => &mut cwd,
-            _ => return Some(1),
-        };
-        let Some(value) = inline.or_else(|| options.next().filter(|v| !v.starts_with("--"))) else {
-            return Some(1);
-        };
-        if value.contains('\0') || dest.replace(value).is_some() {
-            return Some(1);
-        }
-    }
-    let cwd = cwd
-        .filter(|s| !s.is_empty())
-        .map(Path::new)
-        .or_else(|| Path::new(path).parent())
-        .unwrap_or(Path::new("."));
-    Some(
-        if launch(Path::new(path), args_value.unwrap_or(""), cwd).is_ok() {
-            0
-        } else {
-            1
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn helper_arguments_roundtrip_through_windows_parser() {
-        use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
-        let values = [
-            "ShutStart.exe",
-            "--shell-launch",
-            r"C:\A B\test.lnk",
-            r#"--shell-args=--name "two words" --output "C:\examples\\""#,
-            r"--shell-cwd=C:\",
-        ];
-        let line = wide(
-            values
-                .iter()
-                .map(|s| quote(s))
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
-        .unwrap();
-        unsafe {
-            let mut len = 0;
-            let parsed = CommandLineToArgvW(line.as_ptr(), &mut len);
-            assert!(!parsed.is_null());
-            let actual: Vec<_> = std::slice::from_raw_parts(parsed, len as usize)
-                .iter()
-                .map(|s| {
-                    let mut n = 0;
-                    while *s.add(n) != 0 {
-                        n += 1
-                    }
-                    String::from_utf16_lossy(std::slice::from_raw_parts(*s, n))
-                })
-                .collect();
-            LocalFree(parsed.cast());
-            assert_eq!(actual, values);
+    fn missing_desktop_cannot_launch_an_ordinary_item() {
+        assert!(ensure_ordinary_desktop(null_mut()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows Explorer desktop"]
+    fn explorer_launch_runs_the_target_with_ordinary_permissions() {
+        use std::time::{Duration, Instant};
+
+        let directory = tempfile::Builder::new()
+            .prefix("ShutStart desktop ")
+            .tempdir()
+            .unwrap();
+        let output = directory.path().join("child result.txt");
+        let target =
+            resolve(r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe").unwrap();
+        // A relative output file verifies that Explorer also honored the working directory.
+        let args = r#"-NoLogo -NoProfile -NonInteractive -Command "$p = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()); [IO.File]::WriteAllText('child result.txt', $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator).ToString())""#;
+        desktop_launch(&target, args, directory.path()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(value) = std::fs::read_to_string(&output)
+                && !value.is_empty()
+            {
+                assert_eq!(value, "False");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "desktop child did not write its result"
+            );
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -378,51 +317,6 @@ mod tests {
         assert!(missing.contains("文件不存在"));
         let directory = start(r"%SystemRoot%\System32", "", "", false).unwrap_err();
         assert!(directory.contains("启动目标不是文件"));
-        assert_eq!(helper(&["--settings".into()]), None);
-        assert_eq!(helper(&["--shell-launch".into()]), Some(1));
-    }
-
-    #[test]
-    fn helper_refuses_elevated_callers_and_invalid_arguments_before_launch() {
-        for (elevated, argv) in [
-            (true, vec!["--shell-launch", "test.exe"]),
-            (false, vec!["--shell-launch"]),
-            (false, vec!["--shell-launch", "--shell-cwd"]),
-            (false, vec!["--shell-launch", "test.exe", "--shell-args"]),
-            (false, vec!["--shell-launch", "test.exe", "--other"]),
-            (
-                false,
-                vec![
-                    "--shell-launch",
-                    "test.exe",
-                    "--shell-args=a",
-                    "--shell-args=b",
-                ],
-            ),
-        ] {
-            let args = argv.into_iter().map(String::from).collect::<Vec<_>>();
-            assert_eq!(
-                helper_with(&args, elevated, |_, _, _| panic!("unexpected launch")),
-                Some(1)
-            );
-        }
-        let args = [
-            "--shell-launch",
-            r"C:\A B\x.lnk",
-            r#"--shell-args=--name "a b""#,
-            "--shell-cwd",
-            r"C:\A B",
-        ]
-        .map(String::from);
-        assert_eq!(
-            helper_with(&args, false, |p, args, dir| {
-                assert_eq!(p, Path::new(r"C:\A B\x.lnk"));
-                assert_eq!(args, r#"--name "a b""#);
-                assert_eq!(dir, Path::new(r"C:\A B"));
-                Ok(())
-            }),
-            Some(0)
-        );
     }
 
     #[test]
